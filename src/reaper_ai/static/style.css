@@ -261,6 +261,8 @@ h1 { margin: 0; color: #f0f7ff; font-size: 18px; letter-spacing: .01em; }
 .mcp-choices { display: flex; flex-wrap: wrap; gap: 6px 14px; }
 .mcp-choices label { display: flex; align-items: center; gap: 6px; color: #d9edff; font-size: 12px; }
 .mcp-choices .muted { font-size: 11px; }
+.mcp-choice { display: flex; align-items: center; gap: 4px; }
+.mcp-choice .icon-button { padding: 0 5px; font-size: 12px; line-height: 1.4; }
 .mcp-server-list { display: grid; gap: 8px; }
 .mcp-server { display: grid; gap: 6px; padding: 10px; border: 1px solid #213d5b; border-radius: 8px; background: #08121e; }
 .mcp-server.disabled { opacity: .7; }

@@ -554,7 +554,11 @@ function renderProjectMcp(project = projectForId()) {
     const label = document.createElement('label'); const input = document.createElement('input'); input.type = 'checkbox'; input.value = server.id; input.checked = selected.has(server.id);
     const text = document.createElement('span'); text.textContent = server.id; label.append(input, text);
     if (!server.enabled) { const note = document.createElement('span'); note.className = 'muted'; note.textContent = '(global deaktiviert)'; label.appendChild(note); }
-    container.appendChild(label);
+    // The gear opens the global editor; outside the label so it never toggles the checkbox.
+    const edit = mcpButton('⚙', () => { editMcpServer(server); $('mcp-settings').scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 'secondary icon-button');
+    edit.title = `MCP-Server „${server.id}“ global bearbeiten`; edit.setAttribute('aria-label', edit.title);
+    const choice = document.createElement('div'); choice.className = 'mcp-choice'; choice.append(label, edit);
+    container.appendChild(choice);
   }
 }
 async function loadMcpServers() {
@@ -601,9 +605,11 @@ async function saveMcpServer() {
   if (!id) { info('mcp-status', 'Name (Server-ID) ist erforderlich', 'err'); return; }
   try {
     const body = { config: mcpFormConfig() }; if (editingMcp && editingMcp.id !== id) body.previous_id = editingMcp.id;
+    // Keep the project's (possibly unsaved) server selection, following a rename.
+    const keep = selectedProjectMcp().map(item => item === editingMcp?.id ? id : item);
     await request(`/mcp/servers/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) });
     if (editingMcp) mcpTests.delete(editingMcp.id); mcpTests.delete(id);
-    editingMcp = null; $('mcp-form').hidden = true; await loadMcpServers(); await refreshProjectSelections();
+    editingMcp = null; $('mcp-form').hidden = true; await loadMcpServers(); await refreshProjectSelections(); renderProjectMcp({ mcp_servers: keep });
     info('mcp-status', `MCP-Server ${id} gespeichert · gilt ab dem nächsten Run`, 'ok');
   } catch (error) { info('mcp-status', error.message, 'err'); }
 }
@@ -645,11 +651,13 @@ function applyTaskQueue(data) {
   if (!current) restoreActive();
 }
 function renderTasks() {
-  const { tasks, state, completed, total } = taskQueue;
+  const { tasks, state, completed, total, planning_run_id: planning } = taskQueue;
   const running = tasks.findIndex(task => task.status === 'running'), failed = tasks.some(task => task.status === 'failed');
-  info('task-progress', running >= 0 ? `Aufgabe ${running + 1}/${total} läuft · ${completed} erledigt` : total ? `${completed}/${total} abgeschlossen${failed ? ' · angehalten' : ''}` : 'Keine Aufgaben', running >= 0 ? 'ok' : failed ? 'err' : 'muted');
+  if (planning) info('task-progress', 'Sentinel plant Aufgaben …', 'ok');
+  else info('task-progress', running >= 0 ? `Aufgabe ${running + 1}/${total} läuft · ${completed} erledigt` : total ? `${completed}/${total} abgeschlossen${failed ? ' · angehalten' : ''}` : 'Keine Aufgaben', running >= 0 ? 'ok' : failed ? 'err' : 'muted');
   const next = tasks.find(task => task.status !== 'completed');
-  $('tasks-start').disabled = state === 'running' || running >= 0 || next?.status !== 'open';
+  $('tasks-plan').disabled = Boolean(planning) || state === 'running' || running >= 0;
+  $('tasks-start').disabled = Boolean(planning) || state === 'running' || running >= 0 || next?.status !== 'open';
   $('tasks-pause').disabled = state !== 'running';
   $('tasks-resume').disabled = state === 'running' || running >= 0 || next?.status !== 'failed';
   const list = $('task-list'); list.replaceChildren();
@@ -702,6 +710,16 @@ async function saveTask() {
 async function deleteTask(task) { if (!confirm(`Aufgabe „${task.title}“ aus der Liste entfernen? Chat und Run-Verlauf bleiben erhalten.`)) return; try { await request(tasksUrl(`/${encodeURIComponent(task.task_id)}`), { method: 'DELETE' }); if (editingTask === task.task_id) resetTaskForm(); await loadTasks(); } catch (error) { info('task-progress', error.message, 'err'); } }
 async function moveTask(index, offset) { const ids = taskQueue.tasks.map(task => task.task_id); [ids[index], ids[index + offset]] = [ids[index + offset], ids[index]]; try { applyTaskQueue(await request(tasksUrl('/order'), { method: 'POST', body: JSON.stringify({ task_ids: ids }) })); } catch (error) { info('task-progress', error.message, 'err'); } }
 async function taskCommand(command) { try { const data = await request(tasksUrl(`/${command}`), { method: 'POST' }); applyTaskQueue(data); const active = data.tasks.find(task => task.status === 'running'); if (active && active.conversation_id !== conversationId) await conversations(active.conversation_id); if (!current && active) await restoreActive(); } catch (error) { info('task-progress', error.message, 'err'); await loadTasks(); } }
+// „Mit Sentinel planen“: the text field holds the goal; a Sentinel run in its own
+// chat inspects the project and appends its tasks to this list as open tasks.
+async function planTasks() {
+  const goal = $('task-new').value.trim(); if (!goal) { info('task-progress', 'Ziel für die Planung eingeben', 'err'); return; }
+  if (editingTask) { info('task-progress', 'Erst die Bearbeitung speichern oder verwerfen', 'err'); return; }
+  $('tasks-plan').disabled = true;
+  try { const run = await request(tasksUrl('/plan'), { method: 'POST', body: JSON.stringify({ goal }) }); resetTaskForm(); await conversations(run.conversation_id); watchRun(run); await loadTasks(); }
+  catch (error) { info('task-progress', `Planung nicht gestartet: ${error.message}`, 'err'); $('tasks-plan').disabled = false; }
+}
+$('tasks-plan').addEventListener('click', planTasks);
 $('task-add').addEventListener('click', saveTask); $('task-edit-cancel').addEventListener('click', resetTaskForm);
 $('task-new').addEventListener('keydown', event => { if (event.key === 'Enter' && event.ctrlKey) { event.preventDefault(); saveTask(); } });
 $('tasks-start').addEventListener('click', () => taskCommand('start')); $('tasks-pause').addEventListener('click', () => taskCommand('pause')); $('tasks-resume').addEventListener('click', () => taskCommand('resume'));

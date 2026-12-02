@@ -1,0 +1,82 @@
+<#
+.SYNOPSIS
+    Startet REAPER-AI (uvicorn) aus dem Ordner, in dem dieses Skript liegt.
+
+.EXAMPLE
+    .\start-reaper.ps1
+    .\start-reaper.ps1 -Model "qwen3.8-q5:latest" -Port 8080 -NoBrowser
+#>
+[CmdletBinding()]
+param(
+    [string]$Model = $(if ($env:REAPER_MODEL) { $env:REAPER_MODEL } else { "qwen3.8-q5:latest" }),
+    [string]$ListenHost = "127.0.0.1",
+    [int]$Port = 8000,
+    [string]$OllamaUrl = $(if ($env:REAPER_OLLAMA_URL) { $env:REAPER_OLLAMA_URL } else { "http://127.0.0.1:11434" }),
+    [switch]$NoBrowser
+)
+
+$ErrorActionPreference = "Stop"
+$root = $PSScriptRoot
+Set-Location -LiteralPath $root
+
+function Fail([string]$msg) {
+    Write-Host ""
+    Write-Host "FEHLER: $msg" -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "REAPER-AI Start" -ForegroundColor Cyan
+Write-Host "  Ordner : $root"
+
+# 1) Virtuelle Umgebung pruefen
+$python = Join-Path $root ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $python)) {
+    Fail ".venv nicht gefunden ($python). Einrichten mit:`n  py -3.12 -m venv .venv`n  .\.venv\Scripts\python.exe -m pip install -e ."
+}
+$ErrorActionPreference = "Continue"
+& $python -c "import uvicorn, reaper_ai" 2>$null
+$ErrorActionPreference = "Stop"
+if ($LASTEXITCODE -ne 0) {
+    Fail "uvicorn oder reaper_ai fehlt in .venv. Installieren mit:`n  .\.venv\Scripts\python.exe -m pip install -e ."
+}
+
+# 2) Ollama pruefen
+$ollamaBase = $OllamaUrl.TrimEnd("/")
+Write-Host "  Ollama : $ollamaBase"
+try {
+    $tags = Invoke-RestMethod -Uri "$ollamaBase/api/tags" -TimeoutSec 5
+} catch {
+    Fail "Ollama ist unter $ollamaBase nicht erreichbar. Bitte Ollama starten (z. B. 'ollama serve' oder die Ollama-App)."
+}
+$names = @($tags.models | ForEach-Object { $_.name })
+if ($names -notcontains $Model) {
+    Write-Host "  WARNUNG: Modell '$Model' ist in Ollama nicht installiert (ollama pull $Model)." -ForegroundColor Yellow
+}
+
+# 3) Port pruefen
+$inUse = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+if ($inUse) {
+    Fail "Port $Port ist bereits belegt (laeuft REAPER-AI schon?). Anderen Port waehlen mit -Port."
+}
+
+# 4) Umgebung setzen
+$env:REAPER_MODEL = $Model
+$env:REAPER_OLLAMA_URL = $ollamaBase
+$url = "http://${ListenHost}:$Port/"
+Write-Host "  Modell : $Model"
+Write-Host "  URL    : $url"
+Write-Host ""
+
+# 5) Browser oeffnen, sobald der Server antwortet (im Hintergrund)
+if (-not $NoBrowser) {
+    Start-Job -ArgumentList $url -ScriptBlock {
+        param($u)
+        for ($i = 0; $i -lt 60; $i++) {
+            try { Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 2 | Out-Null; Start-Process $u; return } catch { Start-Sleep -Seconds 1 }
+        }
+    } | Out-Null
+}
+
+# 6) Server starten (Strg+C beendet)
+& $python -m uvicorn reaper_ai.api:app --host $ListenHost --port $Port
+exit $LASTEXITCODE

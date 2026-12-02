@@ -100,9 +100,102 @@ def _decision_system_prompt() -> str:
     """Keep Sentinel's technical contract intact while adding project guidance."""
     project_prompt = os.environ.get("REAPER_PROJECT_SYSTEM_PROMPT", "").strip()
     system = _AGENT_DECISION_SYSTEM.replace("{shell_environment}", _shell_environment())
+    mode = _task_mode()
+    if mode == "plan":
+        system += "\n\n" + _TASK_PLANNING_CONTRACT
+    elif mode == "queue":
+        open_tasks = "\n".join(json.dumps({"task_id": task["task_id"], "title": task.get("title", ""),
+                                           "prompt": _short_text(task.get("prompt"), 800)}, ensure_ascii=False)
+                               for task in _open_tasks()) or "(none)"
+        system += "\n\n" + _TASK_QUEUE_CONTRACT.replace("{open_tasks}", open_tasks)
     if not project_prompt:
         return system
     return system + "\n\nProject-specific instructions (supplemental; the technical contract above remains binding):\n" + project_prompt
+
+
+# Task planning is a mode of the same Sentinel run, set by the API for the project's
+# task list: "plan" turns a development goal into tasks, "queue" lets a task run
+# propose changes to the open tasks after it. The API applies the result.
+_MAX_PLANNED_TASKS = 20
+
+
+def _task_mode() -> str:
+    return os.environ.get("REAPER_TASK_MODE", "").strip()
+
+
+def _open_tasks() -> list[dict[str, Any]]:
+    try:
+        tasks = json.loads(os.environ.get("REAPER_OPEN_TASKS", "[]"))
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(tasks, list):
+        return []
+    return [task for task in tasks if isinstance(task, dict) and isinstance(task.get("task_id"), str)]
+
+
+def _planned_task(item: Any) -> dict[str, str] | None:
+    if not isinstance(item, dict) or not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
+        return None
+    title = item.get("title") if isinstance(item.get("title"), str) else ""
+    return {"title": title.strip()[:200], "prompt": item["prompt"].strip()[:16_000]}
+
+
+def _final_task_fields(decision: dict[str, Any]) -> dict[str, Any] | str:
+    """Validate the task list fields of a final decision; a string is the error fed back to the model."""
+    mode = _task_mode()
+    if mode == "plan":
+        tasks = decision.get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            return "Task planning final report must include a non-empty `tasks` list"
+        planned = [_planned_task(item) for item in tasks[:_MAX_PLANNED_TASKS]]
+        if any(task is None for task in planned):
+            return "Every planned task needs a non-empty string `prompt`"
+        return {"task_plan": planned}
+    if mode != "queue" or decision.get("task_updates") in (None, []):
+        return {}
+    updates = decision["task_updates"]
+    if not isinstance(updates, list):
+        return "`task_updates` must be a list"
+    known = {task["task_id"] for task in _open_tasks()}
+    accepted = []
+    for item in updates[:_MAX_PLANNED_TASKS]:
+        op = item.get("op") if isinstance(item, dict) else None
+        if op not in {"update", "delete", "add"}:
+            return "Every `task_updates` entry needs op update, delete or add"
+        if op in {"update", "delete"} and item.get("task_id") not in known:
+            return f"`task_updates` may only change listed open tasks, not {item.get('task_id')!r}"
+        before = item.get("before_task_id")
+        if op == "add" and before is not None and before not in known:
+            return f"`before_task_id` must name a listed open task, not {before!r}"
+        if op == "add" and _planned_task(item) is None:
+            return "An added task needs a non-empty string `prompt`"
+        if op == "update" and not any(isinstance(item.get(key), str) and item[key].strip() for key in ("title", "prompt")):
+            return "A task update needs a new `title` or `prompt`"
+        accepted.append({key: item[key].strip() for key in ("op", "task_id", "title", "prompt", "before_task_id")
+                         if isinstance(item.get(key), str) and item[key].strip()})
+    return {"task_updates": accepted}
+
+
+_TASK_PLANNING_CONTRACT = """Task planning mode: this run plans the development goal in the task for the project's sequential task
+list; it does not implement it. Inspect the project with the tools you need as far as needed to plan concretely.
+Finish with `kind: final` and a `tasks` list in execution order:
+"tasks":[{"title":"short imperative title","prompt":"self-contained assignment for one later run"}]
+Each task later runs as a fresh Sentinel run that sees only its own prompt and the repository as the earlier tasks
+left it. Each prompt names the files or components concerned, the concrete change and how to verify it. Prefer 2 to 8
+focused tasks; do not plan tasks for committing, pushing or releasing.
+Language: write every title, prompt and verification step in the language the user wrote the goal in (German goal ->
+German tasks), not in the language of these instructions."""
+
+_TASK_QUEUE_CONTRACT = """Task list mode: this run executes one task of the project's sequential task list. Do the current task
+only. If evidence observed in this run shows that an open task listed below is wrong, obsolete, or that a step needed for
+the overall goal is missing, add `task_updates` to the final decision:
+"task_updates":[{"op":"update","task_id":"listed id","title":"optional","prompt":"optional"},
+                {"op":"delete","task_id":"listed id"},
+                {"op":"add","title":"short title","prompt":"self-contained assignment","before_task_id":"optional listed id"}]
+Only the listed open tasks can be changed; added tasks go to the end unless `before_task_id` is given. Completed tasks
+and their history stay unchanged. Omit `task_updates` when the remaining list still fits.
+Open tasks after the current one:
+{open_tasks}"""
 
 
 class AgentRunState(TypedDict):
@@ -1558,7 +1651,11 @@ def agent_decide(state: AgentRunState) -> dict[str, Any]:
         outcome = decision.get("outcome", "completed")
         if outcome not in {"completed", "partial"}:
             return _decision_error(agent, "Agent final outcome must be completed or partial")
+        task_fields = _final_task_fields(decision)
+        if isinstance(task_fields, str):
+            return _decision_error(agent, task_fields)
         verification = dict(agent["verification"])
+        verification.update(task_fields)
         verification.update({"status": "ready", "summary": str(decision.get("summary", ""))[:4_000],
                              "model_assessment": str(decision.get("verification", ""))[:4_000],
                              "observed_tools": len(agent["observations"]), "outcome": outcome})
@@ -1816,6 +1913,9 @@ def run(task: str, workspace: str) -> dict[str, Any]:
         verification = outcome.get("agent", {}).get("verification", {})
         result["progress"] = _progress_snapshot(outcome.get("agent", {}))
         result["summary"] = verification.get("summary", "")
+        for key in ("task_plan", "task_updates"):
+            if verification.get(key):
+                result[key] = verification[key]
         unresolved_questions = verification.get("unresolved_questions")
         if isinstance(unresolved_questions, list) and unresolved_questions:
             result["unresolved_questions"] = [

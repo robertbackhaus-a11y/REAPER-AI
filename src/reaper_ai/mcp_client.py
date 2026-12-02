@@ -7,11 +7,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from mcp import Client, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 from reaper_ai.persistence import default_database_path
 
@@ -27,9 +30,24 @@ SELECTION_ENV = "REAPER_MCP_SERVERS"
 _run_servers: dict[str, dict[str, Any]] | None = None
 
 
-def _error_text(exc: Exception) -> str:
-    """Keep SDK exceptions useful when their string form is empty."""
+def _error_text(exc: BaseException) -> str:
+    """Keep SDK exceptions useful: unwrap TaskGroup errors and name empty ones."""
+    if isinstance(exc, BaseExceptionGroup):
+        return "; ".join(dict.fromkeys(_error_text(item) for item in exc.exceptions))
     return str(exc).strip() or type(exc).__name__
+
+
+def _run_client(server: dict[str, Any], session: Callable[[TextIO], Awaitable[Any]]) -> Any:
+    """Run one client session with the server timeout; failures carry the inner
+    error and, for stdio servers, the tail of the server's stderr output."""
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errlog:
+        try:
+            return asyncio.run(asyncio.wait_for(session(errlog), timeout=_timeout(server)))
+        except Exception as exc:
+            detail = _error_text(exc)
+            errlog.seek(0)
+            stderr = errlog.read().strip()[-2000:]
+            raise MCPClientError(f"{detail} (server stderr: {stderr})" if stderr else detail) from exc
 
 
 def configuration_path() -> Path:
@@ -91,7 +109,7 @@ def transport(server: dict[str, Any]) -> str:
     return "http" if isinstance(url, str) and url.strip() else "stdio"
 
 
-def _client(server: dict[str, Any]) -> Client:
+def _client(server: dict[str, Any], errlog: TextIO | None = None) -> Client:
     timeout = _timeout(server)
     if transport(server) == "http":
         return Client(server["url"], read_timeout_seconds=timeout)
@@ -109,7 +127,9 @@ def _client(server: dict[str, Any]) -> Client:
     cwd = server.get("cwd")
     if cwd is not None and not isinstance(cwd, str):
         raise MCPClientError("MCP server cwd must be a string")
-    return Client(StdioServerParameters(command=command, args=args, env=environment, cwd=cwd),
+    parameters = StdioServerParameters(command=command, args=args, env=environment, cwd=cwd)
+    # With errlog the server's stderr is captured so a crash on start-up is explainable.
+    return Client(parameters if errlog is None else stdio_client(parameters, errlog=errlog),
                   read_timeout_seconds=timeout)
 
 
@@ -124,8 +144,9 @@ def _tool_data(server_name: str, tool: Any) -> dict[str, Any]:
     }
 
 
-async def _list_server_tools(server_name: str, server: dict[str, Any]) -> list[dict[str, Any]]:
-    async with _client(server) as client:
+async def _list_server_tools(server_name: str, server: dict[str, Any],
+                             errlog: TextIO | None = None) -> list[dict[str, Any]]:
+    async with _client(server, errlog) as client:
         tools: list[dict[str, Any]] = []
         cursor: str | None = None
         while True:
@@ -149,7 +170,7 @@ def discover_mcp_tools() -> dict[str, Any]:
     _run_servers = servers
     for name, server in servers.items():
         try:
-            tools = asyncio.run(asyncio.wait_for(_list_server_tools(name, server), timeout=_timeout(server)))
+            tools = _run_client(server, lambda errlog: _list_server_tools(name, server, errlog))
             result["tools"].extend(tools)
         except Exception as exc:
             # Discovery is advisory: an unavailable external server must not
@@ -180,8 +201,9 @@ def _json_value(value: Any) -> Any:
     return value
 
 
-async def _call_server_tool(server: dict[str, Any], tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    async with _client(server) as client:
+async def _call_server_tool(server: dict[str, Any], tool_name: str, arguments: dict[str, Any],
+                            errlog: TextIO | None = None) -> dict[str, Any]:
+    async with _client(server, errlog) as client:
         # The SDK retains the current schema for validation/header support. This
         # is an action-local refresh, not a discovery pass for every decision.
         await client.list_tools()
@@ -201,8 +223,7 @@ def call_mcp_tool(qualified_name: str, arguments: dict[str, Any]) -> dict[str, A
         raise MCPClientError("MCP tool arguments must be an object")
     server_name, tool_name, server = _resolve_tool(qualified_name)
     try:
-        result = asyncio.run(asyncio.wait_for(_call_server_tool(server, tool_name, arguments),
-                                               timeout=_timeout(server)))
+        result = _run_client(server, lambda errlog: _call_server_tool(server, tool_name, arguments, errlog))
     except Exception as exc:
         raise MCPClientError(f"MCP {server_name}/{tool_name} failed: {_error_text(exc)}") from exc
     result.update({"server": server_name, "name": tool_name})
@@ -298,7 +319,7 @@ def check_server(server_id: str) -> dict[str, Any]:
     started = time.monotonic()
     try:
         validate_server(server_id, server)
-        tools = asyncio.run(asyncio.wait_for(_list_server_tools(server_id, server), timeout=_timeout(server)))
+        tools = _run_client(server, lambda errlog: _list_server_tools(server_id, server, errlog))
     except Exception as exc:
         return {"id": server_id, "ok": False, "error": _error_text(exc), "tools": [],
                 "duration_ms": int((time.monotonic() - started) * 1000)}

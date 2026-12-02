@@ -872,6 +872,11 @@ def delete_project_memory(project_id: str, memory_id: int):
 
 @app.post("/runs", status_code=202)
 def start_run(request: StartRequest):
+    return _start_run(request)
+
+
+def _start_run(request: StartRequest, queue_task: dict | None = None):
+    """Start one run; `queue_task` is the task-list task this run executes, if any."""
     global _active
     project: dict | None = None
     if request.project_id:
@@ -946,6 +951,7 @@ def start_run(request: StartRequest):
                 env["REAPER_MODEL_OPTIONS"] = json.dumps(model_options, separators=(",", ":"))
                 env["REAPER_PROJECT_SYSTEM_PROMPT"] = project_system_prompt
                 env["REAPER_API_RUN_ID"] = run_id
+                env.update(_task_mode_environment(request.task, request.project_id, queue_task))
                 if _is_coding(project):
                     # The repository index exists only for coding projects.
                     env["REAPER_PROJECT_ID"] = request.project_id
@@ -1058,6 +1064,8 @@ def resume_run(run_id: str):
                     "temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16_384
                 }, separators=(",", ":"))
                 env["REAPER_PROJECT_SYSTEM_PROMPT"] = entry.get("project_system_prompt") or ""
+                env.update(_task_mode_environment(entry["task"], entry.get("project_id"),
+                                                  _store.task_for_run(run_id)))
                 env["REAPER_API_RUN_ID"] = run_id
                 if entry.get("project_id"):
                     if project is None or _is_coding(project):
@@ -1189,8 +1197,12 @@ def _task_queue(project_id: str) -> dict:
     except StorageError as exc:
         raise _storage_failure(exc) from exc
     active = next((task for task in tasks if task["status"] == "running"), None)
+    with _lock:
+        live = _runs.get(_active) if _active else None
+    planning = live is not None and live.get("project_id") == project_id and _is_planning_task(live.get("task"))
     return {"project_id": project_id, "state": state, "tasks": tasks,
             "active_task_id": active["task_id"] if active else None,
+            "planning_run_id": live["run_id"] if planning else None,
             "completed": sum(task["status"] == "completed" for task in tasks), "total": len(tasks)}
 
 
@@ -1224,8 +1236,9 @@ def _launch_task(project: dict, task: dict) -> None:
                 conversation_id = _store.create_conversation(
                     workspace=project["workspace"], model=project["model"], title=task["title"],
                     project_id=project["project_id"])["id"]
-            run = start_run(StartRequest(project_id=project["project_id"], task=task["prompt"],
-                                         timeout=task["timeout_seconds"], conversation_id=conversation_id))
+            run = _start_run(StartRequest(project_id=project["project_id"], task=task["prompt"],
+                                          timeout=task["timeout_seconds"], conversation_id=conversation_id),
+                             queue_task=task)
         _store.update_task(task["task_id"], status="running", run_id=run["run_id"],
                            conversation_id=run["conversation_id"], error=None)
     except HTTPException as exc:
@@ -1262,11 +1275,15 @@ def _finish_task(entry: dict) -> None:
     """Record the run outcome on its task, then continue or halt the task list."""
     with _queue_lock:
         try:
+            if _is_planning_task(entry.get("task")):
+                _apply_task_plan(entry)
+                return
             task = _store.task_for_run(entry["run_id"])
             if task is None or task["status"] != "running":
                 return
             if entry["status"] == "completed":
                 _store.update_task(task["task_id"], status="completed", error=None)
+                _apply_task_updates(entry, task)
             else:
                 reason = entry["result"].get("reason") if isinstance(entry.get("result"), dict) else None
                 _store.update_task(task["task_id"], status="failed",
@@ -1288,6 +1305,121 @@ def _start_queue(project_id: str, *, retry_failed: bool) -> dict:
     except StorageError as exc:
         raise _storage_failure(exc) from exc
     return _task_queue(project_id)
+
+
+# Task planning is a capability of the ordinary Sentinel run, not a separate engine:
+# a planning run is an ordinary run whose final report carries a task list, and a
+# task run of the running list may propose changes to the open tasks after it. Only
+# open tasks that never ran can change; completed tasks and run history stay as they are.
+_PLAN_HEADER = "Sentinel task planning: plan the development goal below as an ordered task list for this project. Write all task titles, prompts and verification steps in the language of the goal."
+_PLAN_GOAL = "\n\nGoal:\n"
+
+
+class TaskPlanRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=4_000)
+
+
+def _is_planning_task(text: object) -> bool:
+    return isinstance(text, str) and text.startswith(_PLAN_HEADER)
+
+
+def _editable_tasks(project_id: str, current_task_id: str | None) -> list[dict]:
+    """Open tasks without any run: the only tasks Sentinel may change during the list."""
+    return [task for task in _store.list_tasks(project_id)
+            if task["status"] == "open" and not task["run_id"] and not task["conversation_id"]
+            and task["task_id"] != current_task_id]
+
+
+def _task_mode_environment(text: str, project_id: str | None, queue_task: dict | None) -> dict[str, str]:
+    """Select Sentinel's task mode for one run: plan a goal, or execute a task of the running list."""
+    env = {"REAPER_TASK_MODE": "", "REAPER_OPEN_TASKS": ""}
+    if _is_planning_task(text):
+        env["REAPER_TASK_MODE"] = "plan"
+    elif project_id and queue_task and _store.task_queue_state(project_id) == "running":
+        env["REAPER_TASK_MODE"] = "queue"
+        env["REAPER_OPEN_TASKS"] = json.dumps(
+            [{key: task[key] for key in ("task_id", "title", "prompt")}
+             for task in _editable_tasks(project_id, queue_task["task_id"])], ensure_ascii=False)
+    return env
+
+
+def _task_note(entry: dict, text: str) -> None:
+    if entry.get("conversation_id"):
+        _store.add_message(entry["conversation_id"], role="assistant", content=text, run_id=entry["run_id"])
+
+
+def _apply_task_plan(entry: dict) -> None:
+    """Append the tasks of a finished planning run as open tasks; nothing starts automatically."""
+    result = entry.get("result")
+    plan = result.get("task_plan") if isinstance(result, dict) else None
+    if not entry.get("project_id") or not isinstance(plan, list):
+        return
+    goal = entry["task"].split(_PLAN_GOAL, 1)[-1].strip()
+    titles = []
+    for item in plan[:20]:
+        if isinstance(item, dict) and isinstance(item.get("prompt"), str) and item["prompt"].strip():
+            prompt = f"{item['prompt'].strip()}\n\nOverall goal: {goal}"[:20_000]
+            titles.append(_store.create_task(entry["project_id"], title=str(item.get("title") or ""),
+                                             prompt=prompt)["title"])
+    if titles:
+        _task_note(entry, f"Sentinel added {len(titles)} open tasks to the task list: "
+                          + "; ".join(f"{number}. {title}" for number, title in enumerate(titles, start=1)))
+
+
+def _apply_task_updates(entry: dict, task: dict) -> None:
+    """Apply the open-task changes a completed task run proposed, limited to editable tasks."""
+    result = entry.get("result")
+    updates = result.get("task_updates") if isinstance(result, dict) else None
+    if not isinstance(updates, list) or not updates:
+        return
+    project_id = task["project_id"]
+    notes = []
+    for update in updates[:20]:
+        if not isinstance(update, dict):
+            continue
+        editable = {item["task_id"]: item for item in _editable_tasks(project_id, task["task_id"])}
+        op, target = update.get("op"), editable.get(update.get("task_id"))
+        if op == "update" and target:
+            changes = {key: update[key][:200 if key == "title" else 20_000] for key in ("title", "prompt")
+                       if isinstance(update.get(key), str) and update[key].strip()}
+            if changes:
+                _store.update_task(target["task_id"], **changes)
+                notes.append(f"updated \"{changes.get('title', target['title'])}\"")
+        elif op == "delete" and target:
+            _store.delete_task(target["task_id"])
+            notes.append(f"removed \"{target['title']}\"")
+        elif op == "add" and isinstance(update.get("prompt"), str) and update["prompt"].strip():
+            added = _store.create_task(project_id, title=str(update.get("title") or ""),
+                                       prompt=update["prompt"].strip()[:20_000])
+            before = editable.get(update.get("before_task_id"))
+            if before:
+                order = [item["task_id"] for item in _store.list_tasks(project_id) if item["task_id"] != added["task_id"]]
+                order.insert(order.index(before["task_id"]), added["task_id"])
+                _store.reorder_tasks(project_id, order)
+            notes.append(f"added \"{added['title']}\"" + (f" before \"{before['title']}\"" if before else ""))
+    if notes:
+        _task_note(entry, "Sentinel adjusted the open tasks: " + "; ".join(notes) + ".")
+
+
+@app.post("/projects/{project_id}/tasks/plan", status_code=202)
+def plan_tasks(project_id: str, request: TaskPlanRequest):
+    """Start a Sentinel run that turns a goal into open tasks of this project."""
+    project = _coding_project_or_409(project_id)
+    goal = request.goal.strip()
+    if not goal:
+        raise HTTPException(status_code=422, detail="Describe the development goal")
+    with _lock:
+        if _active is not None:
+            raise HTTPException(status_code=409, detail=f"Run {_active} is still active")
+    try:
+        if _store.task_queue_state(project_id) == "running":
+            raise HTTPException(status_code=409, detail="Pause the task list before planning")
+        conversation = _store.create_conversation(workspace=project["workspace"], model=project["model"],
+                                                  title=f"Plan: {goal[:110]}", project_id=project_id)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    return _start_run(StartRequest(project_id=project_id, task=f"{_PLAN_HEADER}{_PLAN_GOAL}{goal}",
+                                   timeout=600, conversation_id=conversation["id"]))
 
 
 @app.get("/projects/{project_id}/tasks")
