@@ -1,8 +1,8 @@
 # REAPER-AI — Development Roadmap
 
-**Baseline:** v1.2.0 — Multi-Provider Foundation · 10 December 2026 · previous release v1.1.0 (`a7c5543`, 2 December 2026) · Roadmap v1.2.0–v1.4.0 and its binding decisions adopted on 10 December 2026
+**Baseline:** v1.2.1 — Cloud Provider Integration & GUI · 10 December 2026 · previous releases v1.2.0 (`13e809f`, 10 December 2026) and v1.1.0 (`a7c5543`, 2 December 2026) · Roadmap v1.2.0–v1.4.0 and its binding decisions adopted on 10 December 2026
 
-REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollama, SQLite, the existing tool dispatcher, and a vanilla HTML/CSS/JavaScript web interface. This roadmap distinguishes released, evidence-backed capability from planned work. Release targets are planning states, not delivery commitments. From v1.2.0 on, the roadmap adds further model providers beside Ollama. v1.2.0 releases the provider-neutral foundation with Ollama as the only provider; until OpenAI and Anthropic are released within v1.2.x, the stack named here is the implemented state.
+REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollama, SQLite, the existing tool dispatcher, and a vanilla HTML/CSS/JavaScript web interface. This roadmap distinguishes released, evidence-backed capability from planned work. Release targets are planning states, not delivery commitments. From v1.2.0 on, the roadmap adds further model providers beside Ollama. v1.2.0 releases the provider-neutral foundation with Ollama as the only provider; v1.2.1 adds OpenAI and Anthropic as optional cloud providers with GUI configuration, while Ollama stays the default.
 
 ## 1. Release overview
 
@@ -15,8 +15,9 @@ REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollam
 | v0.11.0 | Cross-platform and workflow UI | Released |
 | v1.0.0 | Stable autonomous coding release | Released |
 | v1.1.0 | Task workflow, project knowledge, and Git actions | Released |
-| v1.2.0 | Multi-Provider Foundation | Released (current release, section 7): L01, L02, and the foundations of L06, L07, and L12 |
-| v1.2.x | Multi-Provider Integration (remaining packages) | In progress (section 7): L03–L05 implemented and unreleased; L08–L11, L13–L15 and the remaining parts of L06, L07, and L12 open |
+| v1.2.0 | Multi-Provider Foundation | Released (section 7): L01, L02, and the foundations of L06, L07, and L12 |
+| v1.2.1 | Cloud Provider Integration & GUI | Released (current release, section 7): L03, L04, L05; practical cloud acceptance (L13) open |
+| v1.2.x | Multi-Provider Integration (remaining packages) | In progress (section 7): L08–L11, L13–L15 and the remaining parts of L06, L07, and L12 open |
 | v1.3.0 | Context & Memory Quality | Planned (section 8) |
 | v1.4.0 | Autonomous Reliability | Planned (section 9) |
 
@@ -293,7 +294,7 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 
 **Released in v1.1.0 (`a17d4ff`).** The decision prompt no longer assumes PowerShell: `engine._shell_environment()` describes the shell that the dispatcher actually invokes, Windows PowerShell (`powershell -Command`) on Windows and POSIX `/bin/sh -c` elsewhere, together with the matching syntax hint. This closes the post-release item from section 5. Evidence for this roadmap update: source inspection of `engine.py` and `system_tools.py` only; no dedicated practical run of this change is recorded.
 
-## 7. v1.2.0 — Multi-Provider Foundation (released) and v1.2.x — Multi-Provider Integration (in progress)
+## 7. v1.2.0 — Multi-Provider Foundation (released), v1.2.1 — Cloud Provider Integration & GUI (released), and v1.2.x — Multi-Provider Integration (in progress)
 
 **Goal:** Run Sentinel with local and cloud model providers through one provider-neutral model communication path, without changing the agent architecture.
 
@@ -312,9 +313,38 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 - Credential handling (L06 foundation): `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` are taken out of the API and engine environment, unintended inheritance by supervisor, shell, Git, and MCP child processes is prevented, only a run's own provider receives its credential, and provider error messages are redacted.
 - Test isolation: the suite uses a temporary `REAPER_DATA_DIR` and never touches the real application data.
 
-**Not yet implemented or accepted (v1.2.x):** OpenAI (L03) and Anthropic (L04) providers and provider and model selection in the GUI (L05) (all implemented but unreleased, practical cloud acceptance open, see below), unified usage statistics (L08), subscription integrations (L09, L10), detailed provider error handling (L11), functional provider acceptance with cloud providers (L13), cost overview and budget (L14), and OpenAI-compatible endpoints (L15).
+**Not yet implemented or accepted (v1.2.x):** OpenAI (L03) and Anthropic (L04) providers and provider and model selection in the GUI (L05) (all released later in v1.2.1, practical cloud acceptance open, see below), unified usage statistics (L08), subscription integrations (L09, L10), detailed provider error handling (L11), functional provider acceptance with cloud providers (L13), cost overview and budget (L14), and OpenAI-compatible endpoints (L15).
 
 **Release verification:** 50 of 50 unit tests pass with isolated databases; the practical Ollama acceptance, including checkpoint recovery with the original provider configuration, passed; the production database was demonstrably unchanged by the test run. The evidence is recorded in the L01/L02 and L06/L07/L12 subsections below.
+
+### Release scope of v1.2.1 (10 December 2026)
+
+**Release decision.** After the functional acceptance of L05 including credential management, the shared request guard, and the DNS-rebinding protection on 10 December 2026, v1.2.1 is released explicitly as **Cloud Provider Integration & GUI**. It contains L03, L04, and L05 and the parts of L06, L07, and L12 they need. L13, the integrated practical provider acceptance with real cloud runs, stays open; no package without evidence is marked complete.
+
+**Released in v1.2.1:**
+
+- OpenAI Responses API provider (L03): JSON mode, `store: false`, official endpoint only, no redirects, bounded retries, separated cached-input and reasoning tokens.
+- Anthropic Messages API provider (L04): API version `2026-10-21`, locally validated Sentinel JSON, separated thinking, cache-aware usage accounting.
+- Ollama backward compatibility: Ollama stays the default provider; existing projects, runs, and checkpoints keep working unchanged.
+- Central provider management in the GUI (L05): endpoint and source, authentication, credential status and source, connection check without model generation (model lists only), readable redacted errors; global Ollama endpoint in the additive table `provider_settings`.
+- Per-project provider and model configuration: live model lists, provider-dependent parameters (Anthropic capabilities from the Models API), run time budget (`projects.run_timeout_seconds`), optional Ollama endpoint override.
+- Windows Credential Manager for API keys (`credential_store.py`, targets `REAPER-AI/OPENAI_API_KEY` and `REAPER-AI/ANTHROPIC_API_KEY`); priority credential store > environment variable; keys never in SQLite, configuration, browser storage, responses, or logs; shell, Git, and MCP processes never receive a key.
+- Provider, model, and token display in the run panel (cache and reasoning parts separate, missing usage shown as such).
+- Start independent of Ollama: `start-reaper.ps1` only warns when Ollama is unreachable.
+- Recovery with the run's original provider, endpoint, model, and parameters; credentials are fetched again from the current source.
+- Shared request guard (`api._request_guard`) for all state-changing endpoints and central Host validation (`api._HostGuard`) for all requests against DNS rebinding; optional `REAPER_ALLOWED_HOSTS`.
+
+**Release verification:** 64 of 64 unit tests pass with isolated databases and an isolated Credential Manager target; `%LOCALAPPDATA%\REAPER-AI` was unchanged by the suite, and no `REAPER-AI` entry existed in the Windows Credential Manager after it. The practical GUI and security checks are recorded in the L05 subsection below. No paid cloud request was made for the release.
+
+**Known limitations of v1.2.1:**
+
+- The practical OpenAI and Anthropic acceptance with real coding runs is open (L13); both providers are verified with simulated API responses and free model-list calls only.
+- ChatGPT and Claude subscription integration (L09, L10) is not implemented.
+- No complete cost overview or budget control (L14).
+- Linux and macOS are not practically tested for the v1.2.1 features; credential storage there stays with environment variables.
+- The Host check and the request guard do not replace user authentication; REAPER-AI must not be operated unprotected in a LAN or the Internet.
+
+**Open after v1.2.1 (v1.2.x):** L08, L09, L10, L11, L13, L14, L15, and the remaining parts of L06, L07, and L12.
 
 **Starting point (v1.1.0 source):** model decisions are requested directly from Ollama `/api/chat` in `engine.py` (`OLLAMA_URL`, `_ollama_options()`), the API's model list queries the same Ollama server (`REAPER_OLLAMA_URL`), and input/output tokens are taken from Ollama's `prompt_eval_count`/`eval_count`. Projects already store a model and decision options, and runs store their model options (`model_options_json`). The API starts the supervisor, and `run_shell_command()` starts shell commands, each with a copy of the full process environment; stdio MCP servers receive the `env` configured in `mcp.json`. `httpx` is already a runtime dependency.
 
@@ -365,9 +395,9 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 | --- | --- | --- |
 | L01 | Provider-neutral model communication | One small internal call path used by the existing engine; no new framework, agent, or orchestration layer. Precedes all other v1.2.0 packages. **Released in v1.2.0** (see below). |
 | L02 | Migration of the existing Ollama integration | Ollama becomes the first provider behind L01. Existing behavior, `REAPER_OLLAMA_URL`, and the decision options stay unchanged. **Released in v1.2.0** (see below). |
-| L03 | OpenAI Responses API | Provider behind L01. **Implemented, unreleased** (see below); verified with simulated API responses only, practical cloud acceptance open. |
-| L04 | Anthropic Messages API | Provider behind L01. **Implemented, unreleased** (see below); verified with simulated API responses only, practical cloud acceptance open. |
-| L05 | Provider and model selection in the GUI | Per project, extending the existing project model settings. Selection is deliberate and manual; automatic multi-model routing remains deferred (section 11). **Implemented, unreleased** (see below), including global provider settings and API keys in the Windows Credential Manager. |
+| L03 | OpenAI Responses API | Provider behind L01. **Released in v1.2.1** (see below); verified with simulated API responses only, practical cloud acceptance open. |
+| L04 | Anthropic Messages API | Provider behind L01. **Released in v1.2.1** (see below); verified with simulated API responses only, practical cloud acceptance open. |
+| L05 | Provider and model selection in the GUI | Per project, extending the existing project model settings. Selection is deliberate and manual; automatic multi-model routing remains deferred (section 11). **Released in v1.2.1** (see below), including global provider settings and API keys in the Windows Credential Manager; practical cloud acceptance open (L13). |
 | L06 | Secure local credential management | Environment variables first; prevents credential inheritance by supervisor, engine, shell processes, and stdio MCP servers. See binding decisions. **Foundation released in v1.2.0** (see below); provider-side use opens with L03/L04, OAuth and OS credential storage with L09/L10. |
 | L07 | Provider-specific model parameters | Extends the existing per-project decision options to per-provider parameters; the agent logic stays provider-neutral. **Foundation released in v1.2.0** (see below); OpenAI and Anthropic parameters open with L03/L04. |
 | L08 | Unified token and usage statistics | One usage format for all providers. Candidate: cross-process totals for recovered runs (known limitation, section 2). |
@@ -405,7 +435,7 @@ Evidence (10 December 2026): 50 unit tests pass (47 existing plus three new: v1.
 
 **Correction: test isolation.** `tests/isolated_data.py` sets `REAPER_DATA_DIR` to a new temporary directory (removed at exit) and clears `REAPER_MCP_CONFIG`; every test module that imports `reaper_ai` imports it first, and it refuses to run once `reaper_ai.api` has already created its store. The store, `mcp.json`, and every test process started by the suite (supervisor/engine probes, credential and endpoint probes) therefore use the temporary directory; the test databases and configs that were created in the repository root now live there too. No production code changed for this. Evidence: 50 tests pass; size, modification time, and SHA-256 of every file in `%LOCALAPPDATA%\REAPER-AI` were identical before and after the suite run, and an isolated import resolves the store and `mcp.json` under `%TEMP%\reaper-ai-tests-*`. Recovery now also keeps the resolved endpoint: the recovery unit test changes `REAPER_OLLAMA_URL` and the project endpoint between start and resume and still gets the original endpoint.
 
-### L03 — OpenAI Responses API (implemented, unreleased)
+### L03 — OpenAI Responses API (released in v1.2.1)
 
 **Architecture.** `OpenAIProvider` (provider ID `openai`) in `providers.py` implements the existing contract (`ModelRequest` → `ModelResponse`, `ProviderError`, `parse_decision()`, `redact()`) on the existing `httpx`; no SDK, no new dependency. One decision is one `POST https://api.openai.com/v1/responses` with `Authorization: Bearer <OPENAI_API_KEY>`, `input` = a `developer` message with Sentinel's full system prompt and a `user` message with the full decision context, `text.format = {"type": "json_object"}`, and `store: false`. No `previous_response_id`, `conversation`, tools, hosted tools, agents, streaming, or response IDs are used or stored; every call is self-contained, so recovery depends on no provider-side state. There is no provider fallback.
 
@@ -425,7 +455,7 @@ Evidence (10 December 2026): 50 unit tests pass (47 existing plus three new: v1.
 
 **Evidence (10 December 2026, simulated only).** 55 unit tests pass (50 existing, one adjusted because `openai` is now a known provider ID, plus five in `tests/test_openai_provider.py` against an in-process `httpx.MockTransport`): request body, header, endpoint, no redirects, budget timeout, parameters, JSON mode with free-form tool arguments, and usage accounting; 16 error cases with kind, disposition, single request, and redaction, plus the bounded retry backoff; endpoint and credential restrictions; a run that ends `failed` on HTTP 401; project parameters, `GET /models` with provider and project, run snapshot, and recovery on the original OpenAI configuration with the credential fetched again and absent from SQLite. `%LOCALAPPDATA%\REAPER-AI` was unchanged by the suite (SHA-256 of all 40 files). **Open:** no request was sent to the real OpenAI API (no cost approval); the practical cloud acceptance (real request/response, usage values, error texts, parameter acceptance of concrete models) remains open and belongs to L13. Not released; no version change.
 
-### L04 — Anthropic Messages API (implemented, unreleased)
+### L04 — Anthropic Messages API (released in v1.2.1)
 
 **Architecture.** `AnthropicProvider` (provider ID `anthropic`) in `providers.py` implements the same contract (`ModelRequest` → `ModelResponse`, `ProviderError`, `parse_decision()`, `redact()`) on the existing `httpx`; no SDK, no new dependency. The transport shared with OpenAI (one official endpoint, the provider's own credential, no redirects, no retries inside the provider) moved into a small `_CloudProvider` base class; OpenAI behavior is unchanged. One decision is one `POST https://api.anthropic.com/v1/messages` with `Authorization: Bearer <ANTHROPIC_API_KEY>` and `anthropic-version: 2026-10-21` (the current API version; Developer API keys documentation and API versions page, read 10 December 2026), `system` = Sentinel's full system prompt, one `user` message with the full decision context, and `max_tokens`. No tools, server tools, agents, Managed Agents, message threads, streaming, prefill, or provider-side conversation state are used; every call is self-contained. There is no provider fallback.
 
@@ -445,7 +475,7 @@ Evidence (10 December 2026): 50 unit tests pass (47 existing plus three new: v1.
 
 **Evidence (10 December 2026, simulated only).** 61 unit tests pass (55 existing, one adjusted because `anthropic` is now a known provider ID, plus six in `tests/test_anthropic_provider.py` against an in-process `httpx.MockTransport`): request body, headers, API version, endpoint, no redirects, budget timeout, parameters, free-form tool arguments, separated thinking, cache-aware usage accounting, fenced answer, missing usage; parameter validation including the removed sampling parameters; 20 error and stop-reason cases with kind, disposition, single request, redaction, and request ID; endpoint and credential isolation from OpenAI and Ollama runs; a run that ends `failed` on HTTP 401; project parameters, paginated `GET /models` by project, run snapshot, and recovery on the original configuration with the credential fetched again and absent from SQLite. All OpenAI and Ollama tests still pass. `%LOCALAPPDATA%\REAPER-AI` was unchanged by the suite (SHA-256 of all 40 files). **Open:** no request was sent to the real Anthropic API (no cost approval); the practical acceptance (real request/response, JSON adherence without a format constraint, usage values, error texts, parameter acceptance of concrete models) remains open and belongs to L13. Not released; no version change.
 
-### L05 — provider management and project model configuration (implemented, unreleased)
+### L05 — provider management and project model configuration (released in v1.2.1)
 
 **Architecture decision.** Configuration is split into global provider settings and per-project model configuration, on the existing GUI (vanilla JavaScript, one new `static/providers.js`), API, and SQLite store; no new provider, agent, or frontend architecture and no new dependency. Details: [ARCHITECTURE.md](ARCHITECTURE.md), section 10.
 
