@@ -147,9 +147,18 @@
       const checkRow = element('div', 'provider-row');
       checkRow.append(button('Verbindung prüfen', () => checkProvider(provider, check, result, models)), result);
       card.append(checkRow, models);
+      if (provider.provider === 'anthropic') card.append(claudeCreditsNote());
       if (provider.chatgpt) card.append(chatgptBlock(provider));
       list.appendChild(card);
     }
+  }
+
+  // L10: static hint only. No subscription detection, no credit balance, no additional billing type.
+  function claudeCreditsNote() {
+    const note = element('small', 'muted', 'Berechtigte Claude-Abonnements (Max, Ultra, Team) können ihr enthaltenes API-Guthaben über eine verknüpfte Claude-Console-Organisation nutzen: einen API-Key dieser Organisation hier speichern. REAPER-AI erkennt kein Abonnement und zeigt kein Guthaben an; die Abrechnung erfolgt ausschließlich in der Claude Console. ');
+    const link = element('a', '', 'Offizielle Dokumentation'); link.href = 'https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers';
+    link.target = '_blank'; link.rel = 'noopener noreferrer'; note.append(link);
+    return note;
   }
 
   // Sign in with ChatGPT: official label, explicit click, browser sign-in at OpenAI, local status only.
