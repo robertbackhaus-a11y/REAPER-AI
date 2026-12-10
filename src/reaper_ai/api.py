@@ -13,7 +13,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -246,7 +246,9 @@ def _installed_models(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None 
     try:
         return provider.list_models()
     except ProviderError as exc:
-        raise HTTPException(status_code=503, detail=f"{provider.label} models unavailable: {exc}") from exc
+        # A missing credential is a local configuration error; everything else is the provider's.
+        status = 422 if exc.kind == "configuration" else 503
+        raise HTTPException(status_code=status, detail=f"{provider.label} models unavailable: {exc}") from exc
 
 
 def _engine_environment(provider_id: str, endpoint: str | None, model: str, model_options: dict) -> dict[str, str]:
@@ -267,8 +269,23 @@ def _engine_environment(provider_id: str, endpoint: str | None, model: str, mode
 
 
 @app.get("/models")
-def get_models():
-    return {"models": _installed_models()}
+def get_models(provider: str | None = None, project_id: str | None = None):
+    """Models of the default provider (unchanged), of ``provider``, or of a project's configuration."""
+    endpoint = None
+    if project_id:
+        project = _project_or_404(project_id)
+        if provider is not None and provider != project["provider"]:
+            raise HTTPException(status_code=422, detail="provider does not match the project's provider")
+        provider, endpoint = project["provider"], project.get("provider_endpoint")
+    provider = provider or DEFAULT_PROVIDER
+    return {"provider": provider, "models": _installed_models(provider, endpoint)}
+
+
+def _validated_provider_options(provider_id: str, options: dict) -> dict:
+    try:
+        return get_provider(provider_id).validate_options(options)
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 class ProjectRequest(BaseModel):
@@ -291,6 +308,8 @@ class ProjectCreateRequest(BaseModel):
     # Model provider and optional endpoint (default: the provider's own, e.g. REAPER_OLLAMA_URL).
     provider: str = Field(default=DEFAULT_PROVIDER, min_length=1, max_length=64)
     provider_endpoint: str | None = Field(default=None, max_length=2_000)
+    # Provider-specific model parameters (OpenAI: max_output_tokens, reasoning_effort, temperature, top_p).
+    provider_options: dict[str, Any] = Field(default_factory=dict)
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -307,6 +326,7 @@ class ProjectUpdateRequest(BaseModel):
     provider: str | None = Field(default=None, min_length=1, max_length=64)
     # "" returns to the provider's default endpoint.
     provider_endpoint: str | None = Field(default=None, max_length=2_000)
+    provider_options: dict[str, Any] | None = None
 
 
 class EditorFileRequest(BaseModel):
@@ -412,9 +432,10 @@ def create_project(request: ProjectCreateRequest):
     servers = _validate_mcp_selection(request.mcp_servers)
     _provider_or_422(request.provider, request.provider_endpoint)
     endpoint = validate_endpoint(request.provider, request.provider_endpoint)
+    options = _validated_provider_options(request.provider, request.provider_options)
     try:
         return _store.create_project(**{**request.model_dump(), "workspace": workspace, "mcp_servers": servers,
-                                        "provider_endpoint": endpoint})
+                                        "provider_endpoint": endpoint, "provider_options": options})
     except StorageError as exc:
         raise _storage_failure(exc) from exc
 
@@ -443,6 +464,12 @@ def update_project(project_id: str, request: ProjectUpdateRequest):
         _provider_or_422(provider_id, endpoint)
         if changes.get("provider_endpoint") is not None:
             changes["provider_endpoint"] = validate_endpoint(provider_id, endpoint) or ""
+    if changes.get("provider") is not None or changes.get("provider_options") is not None:
+        # Parameters must fit the resulting provider; switching providers requires fitting parameters.
+        options = changes["provider_options"] if changes.get("provider_options") is not None \
+            else existing.get("provider_options") or {}
+        changes["provider_options"] = _validated_provider_options(changes.get("provider") or existing["provider"],
+                                                                  options)
     try:
         project = _store.update_project(project_id, **changes)
     except StorageError as exc:

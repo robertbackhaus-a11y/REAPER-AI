@@ -251,6 +251,9 @@ class Store:
         Store._add_column(connection, "projects", "provider_endpoint", "TEXT")
         Store._add_column(connection, "runs", "provider", "TEXT")
         Store._add_column(connection, "runs", "provider_endpoint", "TEXT")
+        # Provider-specific model parameters (L03, e.g. OpenAI max_output_tokens); Ollama keeps
+        # its decision options in the columns temperature, top_p, top_k, num_ctx.
+        Store._add_column(connection, "projects", "provider_options_json", "TEXT NOT NULL DEFAULT '{}'")
         connection.execute("CREATE INDEX IF NOT EXISTS conversations_project_updated ON conversations(project_id, updated_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS runs_project_started ON runs(project_id, started_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS durable_memory_project_created ON durable_memory(project_id, created_at DESC)")
@@ -327,6 +330,8 @@ class Store:
         project = dict(row)
         servers = cls._decoded(project.pop("mcp_servers_json", None))
         project["mcp_servers"] = [item for item in servers if isinstance(item, str)] if isinstance(servers, list) else []
+        options = cls._decoded(project.pop("provider_options_json", None))
+        project["provider_options"] = options if isinstance(options, dict) and "unavailable" not in options else {}
         project["kind"] = project.get("kind") if project.get("kind") in PROJECT_KINDS else "coding"
         if project["kind"] == "chat":
             # The column is NOT NULL; a general chat project stores "" and exposes None.
@@ -340,7 +345,8 @@ class Store:
                        top_k: int = _DEFAULT_MODEL_OPTIONS["top_k"],
                        num_ctx: int = _DEFAULT_MODEL_OPTIONS["num_ctx"],
                        mcp_servers: list[str] | None = None, kind: str = "coding",
-                       provider: str = "ollama", provider_endpoint: str | None = None) -> dict:
+                       provider: str = "ollama", provider_endpoint: str | None = None,
+                       provider_options: dict | None = None) -> dict:
         if kind not in PROJECT_KINDS:
             raise StorageError(f"Unsupported project kind: {kind}")
         if kind == "coding" and not workspace:
@@ -351,18 +357,20 @@ class Store:
                    "model": model, "temperature": temperature, "top_p": top_p, "top_k": top_k,
                    "num_ctx": num_ctx, "mcp_servers_json": self._json(list(mcp_servers or [])),
                    "provider": provider, "provider_endpoint": provider_endpoint or None,
+                   "provider_options_json": self._json(dict(provider_options or {})),
                    "created_at": now, "updated_at": now}
         try:
             with self._connect() as connection:
                 connection.execute(
-                    "INSERT INTO projects(project_id, name, workspace, kind, description, system_prompt, model, temperature, top_p, top_k, num_ctx, mcp_servers_json, provider, provider_endpoint, created_at, updated_at) "
-                    "VALUES(:project_id, :name, :workspace, :kind, :description, :system_prompt, :model, :temperature, :top_p, :top_k, :num_ctx, :mcp_servers_json, :provider, :provider_endpoint, :created_at, :updated_at)",
+                    "INSERT INTO projects(project_id, name, workspace, kind, description, system_prompt, model, temperature, top_p, top_k, num_ctx, mcp_servers_json, provider, provider_endpoint, provider_options_json, created_at, updated_at) "
+                    "VALUES(:project_id, :name, :workspace, :kind, :description, :system_prompt, :model, :temperature, :top_p, :top_k, :num_ctx, :mcp_servers_json, :provider, :provider_endpoint, :provider_options_json, :created_at, :updated_at)",
                     project,
                 )
         except sqlite3.Error as exc:
             raise StorageError(f"Could not save project: {exc}") from exc
         project.pop("mcp_servers_json")
         project["mcp_servers"] = list(mcp_servers or [])
+        project["provider_options"] = self._decoded(project.pop("provider_options_json"))
         if kind == "chat":
             project["workspace"] = None
         return project
@@ -397,6 +405,8 @@ class Store:
             fields["provider_endpoint"] = changes["provider_endpoint"] or None
         if changes.get("mcp_servers") is not None:
             fields["mcp_servers_json"] = self._json(list(changes["mcp_servers"]))
+        if changes.get("provider_options") is not None:
+            fields["provider_options_json"] = self._json(dict(changes["provider_options"]))
         if not fields:
             return self.get_project(project_id)
         fields["updated_at"] = utc_now()

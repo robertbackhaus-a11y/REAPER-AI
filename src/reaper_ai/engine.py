@@ -31,6 +31,9 @@ MAX_WALL_SECONDS = 600
 _MODEL_CALL_TIMEOUT_SECONDS = 300.0
 _MODEL_PROTOCOL_OVERHEAD_BYTES = 512
 _MAX_THINKING_CHARS = 12_000
+# Temporary provider failures (rate limit, network, server): bounded retries within the run budget.
+_MAX_CONSECUTIVE_PROVIDER_RETRIES = 3
+_MAX_PROVIDER_RETRY_DELAY_SECONDS = 30.0
 _RUN = ContextVar("reaper_run_metrics", default=None)
 _LAST_MODEL_RESPONSE = ContextVar("reaper_last_model_response", default=None)
 
@@ -223,19 +226,67 @@ def ask_json(system: str, user: str) -> dict[str, Any]:
         response = provider.decide(request)
     except ProviderError as exc:
         _remember_thinking(provider, exc.thinking)
+        usage = _record_usage(metrics, exc.usage) if exc.usage is not None else {}
         _emit_event("model_activity", status="failed", provider=PROVIDER, model=MODEL,
-                    error_kind=exc.kind, error=_short_text(str(exc)))
+                    error_kind=exc.kind, error=_short_text(str(exc)), **usage)
+        if exc.disposition == "retry":
+            _wait_before_retry(metrics, exc)
         raise
-    input_tokens = response.input_tokens or 0
-    output_tokens = response.output_tokens or 0
     if metrics is not None:
-        metrics["input_tokens"] += input_tokens
-        metrics["output_tokens"] += output_tokens
+        metrics["provider_retries"] = 0
     _emit_event("model_activity", status="completed", provider=PROVIDER, model=MODEL,
-                input_tokens=input_tokens, output_tokens=output_tokens,
-                usage_reported=response.input_tokens is not None and response.output_tokens is not None)
+                **_record_usage(metrics, response.usage()))
     _remember_thinking(provider, response.thinking)
     return response.decision
+
+
+def _record_usage(metrics: dict[str, Any] | None, usage: dict[str, int | None]) -> dict[str, Any]:
+    """Add the reported usage to the run totals; unreported values are never counted as zero.
+
+    ``cached_input_tokens`` and ``reasoning_tokens`` are parts of the input and output totals and
+    are kept separately, never added to them. Returns the ``model_activity`` usage fields.
+    """
+    reported = usage.get("input_tokens") is not None and usage.get("output_tokens") is not None
+    fields: dict[str, Any] = {"input_tokens": usage.get("input_tokens") or 0,
+                              "output_tokens": usage.get("output_tokens") or 0, "usage_reported": reported}
+    for key in ("cached_input_tokens", "reasoning_tokens"):
+        if usage.get(key) is not None:
+            fields[key] = usage[key]
+    if metrics is not None:
+        metrics["input_tokens"] += fields["input_tokens"]
+        metrics["output_tokens"] += fields["output_tokens"]
+        if not reported:
+            metrics["calls_without_usage"] = metrics.get("calls_without_usage", 0) + 1
+        for key in ("cached_input_tokens", "reasoning_tokens"):
+            if key in fields:
+                metrics[key] = (metrics.get(key) or 0) + fields[key]
+    return fields
+
+
+def _wait_before_retry(metrics: dict[str, Any] | None, exc: ProviderError) -> None:
+    """Back off before the next decision; too many consecutive temporary failures end the run."""
+    if metrics is None:
+        return
+    metrics["provider_retries"] = metrics.get("provider_retries", 0) + 1
+    if metrics["provider_retries"] > _MAX_CONSECUTIVE_PROVIDER_RETRIES:
+        raise ProviderError(exc.provider, exc.kind, f"{exc} (gave up after {_MAX_CONSECUTIVE_PROVIDER_RETRIES} "
+                            "consecutive temporary provider failures)", status_code=exc.status_code,
+                            disposition="fail") from exc
+    delay = exc.retry_after if exc.retry_after is not None else 2.0 ** metrics["provider_retries"]
+    remaining = metrics["deadline"] - time.monotonic()
+    delay = min(delay, _MAX_PROVIDER_RETRY_DELAY_SECONDS, max(0.0, remaining - 1.0))
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _run_usage(metrics: dict[str, Any], started: float) -> dict[str, Any]:
+    usage = {"model_calls": metrics["model_calls"], "input_tokens": metrics["input_tokens"],
+             "output_tokens": metrics["output_tokens"]}
+    for key in ("cached_input_tokens", "reasoning_tokens", "calls_without_usage"):
+        if metrics.get(key):
+            usage[key] = metrics[key]
+    usage["elapsed_seconds"] = round(time.monotonic() - started, 1)
+    return usage
 
 
 def _remember_thinking(provider: Any, thinking: str) -> None:
@@ -1605,6 +1656,9 @@ def agent_decide(state: AgentRunState) -> dict[str, Any]:
     except (RunBudgetExceeded, ProviderTimeout):
         raise
     except Exception as exc:
+        if isinstance(exc, ProviderError) and exc.disposition == "fail":
+            # Permanent authentication or configuration failures end the run explicitly.
+            raise
         error = f"Agent decision failed: {exc}"
         _emit_model_thinking(trace_id=trace_id, step=step)
         _emit_event("decision_trace", trace_state="decision", trace_id=trace_id, run_id=run_id, step=step,
@@ -1899,9 +1953,7 @@ def run(task: str, workspace: str) -> dict[str, Any]:
                               for change in observation.get("result", {}).get("changes", [])
                               if isinstance(change, dict) and isinstance(change.get("path"), str)],
             "checks": outcome.get("details", []), "reason": error, "internal_status": internal,
-            "usage": {"model_calls": metrics["model_calls"], "input_tokens": metrics["input_tokens"],
-                      "output_tokens": metrics["output_tokens"],
-                      "elapsed_seconds": round(time.monotonic() - started, 1)},
+            "usage": _run_usage(metrics, started),
             "limitations": ["Tool output is evidence; functional verification requires tools chosen by the agent",
                             "Cancellation requires the process supervisor"],
         }
@@ -1921,14 +1973,12 @@ def run(task: str, workspace: str) -> dict[str, Any]:
         return _complete(result, run_id)
     except (RunBudgetExceeded, ProviderTimeout) as exc:
         return _complete({"status": "timed_out", "reason": str(exc), "changed_files": [], "checks": [],
-                          "usage": {"model_calls": metrics["model_calls"],
-                          "input_tokens": metrics["input_tokens"], "output_tokens": metrics["output_tokens"],
-                          "elapsed_seconds": round(time.monotonic() - started, 1)}}, run_id)
+                          "usage": _run_usage(metrics, started)}, run_id)
     except Exception as exc:
+        if isinstance(exc, ProviderError):
+            exc = f"{exc.provider} {exc.kind} error: {exc}"
         return _complete({"status": "failed", "reason": str(exc), "changed_files": [], "checks": [],
-                          "usage": {"model_calls": metrics["model_calls"],
-                          "input_tokens": metrics["input_tokens"], "output_tokens": metrics["output_tokens"],
-                          "elapsed_seconds": round(time.monotonic() - started, 1)}}, run_id)
+                          "usage": _run_usage(metrics, started)}, run_id)
     finally:
         _RUN.reset(token)
 
