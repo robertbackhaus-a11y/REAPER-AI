@@ -129,7 +129,7 @@ class ApiPersistenceTests(unittest.TestCase):
         self.assertEqual(json.loads(resumed["REAPER_MODEL_OPTIONS"]),
                          {"temperature": 0.3, "top_p": 0.7, "top_k": 12, "num_ctx": 8192})
         with self.assertRaises(api.HTTPException) as unknown:
-            api.update_project(project["project_id"], api.ProjectUpdateRequest(provider="anthropic"))
+            api.update_project(project["project_id"], api.ProjectUpdateRequest(provider="unknown-provider"))
         self.assertEqual(unknown.exception.status_code, 422)
 
     def test_project_run_uses_its_stored_model_snapshot(self):

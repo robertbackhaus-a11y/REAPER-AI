@@ -5,7 +5,8 @@
 Sentinel builds one ``ModelRequest`` per decision and receives one
 ``ModelResponse``. A provider translates that contract into its own wire
 protocol and maps transport and protocol failures onto ``ProviderError``.
-Ollama is the default provider; OpenAI (Responses API) is selected explicitly.
+Ollama is the default provider; OpenAI (Responses API) and Anthropic (Messages API) are
+selected explicitly.
 
 Provider credentials are read from the official environment variables only
 (``CREDENTIAL_ENV_VARS``). ``take_credentials()`` moves them out of the process
@@ -28,7 +29,7 @@ from reaper_ai import __version__ as _version
 
 DEFAULT_PROVIDER = "ollama"
 MAX_REPLY_CHARS = 80_000
-# Official API-key variables of the cloud providers (OpenAI: L03; Anthropic: planned, L04).
+# Official API-key variables of the cloud providers (OpenAI: L03; Anthropic: L04).
 CREDENTIAL_ENV_VARS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 _credentials: dict[str, str] = {}
 _REDACTED = "[REDACTED]"
@@ -126,21 +127,30 @@ class ModelResponse:
     output_tokens: int | None = None
     thinking: str = ""
     info: dict[str, Any] = field(default_factory=dict)
-    # Reported parts of input_tokens and output_tokens (OpenAI); never added to the totals.
+    # Reported parts of input_tokens and output_tokens (USAGE_PART_KEYS); never added to the totals.
     cached_input_tokens: int | None = None
     reasoning_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
 
     def usage(self) -> dict[str, int | None]:
         return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
-                "cached_input_tokens": self.cached_input_tokens, "reasoning_tokens": self.reasoning_tokens}
+                **{key: getattr(self, key) for key in USAGE_PART_KEYS}}
+
+
+# Provider-reported parts of the input and output totals, kept separately and never added to them:
+# OpenAI ``cached_input_tokens`` (cached_tokens), Anthropic ``cache_creation_input_tokens`` and
+# ``cache_read_input_tokens``, and ``reasoning_tokens`` (OpenAI reasoning_tokens, Anthropic thinking_tokens).
+USAGE_PART_KEYS = ("cached_input_tokens", "reasoning_tokens", "cache_creation_input_tokens",
+                   "cache_read_input_tokens")
 
 
 class ProviderError(RuntimeError):
     """A failed model call.
 
-    ``kind`` is configuration, timeout, connection, http, or invalid_response, and for OpenAI also
-    authentication, permission, model_unavailable, invalid_request, context_overflow, quota,
-    rate_limit, server, incomplete, or refusal. ``disposition`` tells the engine what to do:
+    ``kind`` is configuration, timeout, connection, http, or invalid_response, and for the cloud
+    providers also authentication, permission, model_unavailable, invalid_request, context_overflow,
+    quota, rate_limit, server, incomplete, or refusal (Anthropic also overloaded). ``disposition`` tells the engine what to do:
     ``observe`` (default, the previous behavior: an invalid decision the next decision sees),
     ``retry`` (temporary: bounded retries within the run budget), or ``fail`` (end the run).
     """
@@ -288,7 +298,70 @@ class OllamaProvider:
         )
 
 
-class OpenAIProvider:
+def _retry_after(response: httpx.Response) -> float | None:
+    try:
+        value = float(response.headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+class _CloudProvider:
+    """Shared transport of the cloud providers: one official endpoint, its own credential, no redirects.
+
+    The provider never retries itself; temporary failures carry ``disposition="retry"`` for the engine.
+    """
+
+    provider_id = ""
+    label = ""
+    credential_env = ""
+    official_endpoint = ""
+
+    def __init__(self, base_url: str | None = None):
+        if base_url is not None and base_url.rstrip("/") != self.official_endpoint:
+            raise ProviderError(self.provider_id, "configuration",
+                                f"{self.label} credentials are sent only to {self.official_endpoint}; "
+                                f"other or {self.label}-compatible endpoints are not supported", disposition="fail")
+        self.base_url = self.official_endpoint
+
+    def _key(self) -> str:
+        key = credential(self.credential_env)
+        if key is None:
+            raise ProviderError(self.provider_id, "configuration",
+                                f"Credential not configured: set {self.credential_env}", disposition="fail")
+        return key
+
+    def _headers(self) -> dict[str, str]:
+        raise NotImplementedError
+
+    def _http_error(self, response: httpx.Response, action: str) -> ProviderError:
+        raise NotImplementedError
+
+    def _send(self, method: str, path: str, timeout: float, action: str, body: dict | None = None,
+              params: dict | None = None) -> dict:
+        try:
+            # Never follow redirects: the credential must not reach another host.
+            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                response = client.request(method, f"{self.base_url}{path}", headers=self._headers(), json=body,
+                                          params=params)
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeout(self.provider_id, f"{self.label} {action} timed out: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(self.provider_id, "connection", f"{self.label} {action} failed: {exc}",
+                                disposition="retry") from exc
+        if not response.is_success:
+            raise self._http_error(response, action)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ProviderError(self.provider_id, "invalid_response",
+                                f"Invalid {self.label} {action} response: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ProviderError(self.provider_id, "invalid_response", f"Invalid {self.label} {action} response")
+        return payload
+
+
+class OpenAIProvider(_CloudProvider):
     """OpenAI Responses API (``POST /v1/responses``) in JSON mode, without provider-side storage.
 
     The Sentinel decision contract carries free-form tool arguments, which a strict Structured
@@ -310,13 +383,6 @@ class OpenAIProvider:
     _QUOTA_CODES = {"insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded",
                     "project_spend_limit_exceeded", "api_key_spend_limit_exceeded",
                     "organization_usage_limit_exceeded"}
-
-    def __init__(self, base_url: str | None = None):
-        if base_url is not None and base_url.rstrip("/") != self.official_endpoint:
-            raise ProviderError(self.provider_id, "configuration",
-                                f"OpenAI credentials are sent only to {self.official_endpoint}; "
-                                "other or OpenAI-compatible endpoints are not supported", disposition="fail")
-        self.base_url = self.official_endpoint
 
     @classmethod
     def validate_options(cls, options: Any) -> dict[str, Any]:
@@ -352,11 +418,7 @@ class OpenAIProvider:
         return self.validate_options(configured if isinstance(configured, dict) else {})
 
     def _headers(self) -> dict[str, str]:
-        key = credential(self.credential_env)
-        if key is None:
-            raise ProviderError(self.provider_id, "configuration",
-                                f"Credential not configured: set {self.credential_env}", disposition="fail")
-        return {"Authorization": f"Bearer {key}", "User-Agent": f"reaper-ai/{_version}"}
+        return {"Authorization": f"Bearer {self._key()}", "User-Agent": f"reaper-ai/{_version}"}
 
     def _http_error(self, response: httpx.Response, action: str) -> ProviderError:
         status = response.status_code
@@ -389,32 +451,8 @@ class OpenAIProvider:
             kind, disposition = "server", "retry"
         else:
             kind, disposition = "http", "fail"
-        try:
-            retry_after = float(response.headers.get("retry-after", ""))
-        except ValueError:
-            retry_after = None
         return ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
-                             retry_after=retry_after if retry_after is not None and retry_after >= 0 else None)
-
-    def _send(self, method: str, path: str, timeout: float, action: str, body: dict | None = None) -> dict:
-        try:
-            # Never follow redirects: the credential must not reach another host.
-            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-                response = client.request(method, f"{self.base_url}{path}", headers=self._headers(), json=body)
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeout(self.provider_id, f"OpenAI {action} timed out: {exc}") from exc
-        except httpx.HTTPError as exc:
-            raise ProviderError(self.provider_id, "connection", f"OpenAI {action} failed: {exc}",
-                                disposition="retry") from exc
-        if not response.is_success:
-            raise self._http_error(response, action)
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ProviderError(self.provider_id, "invalid_response", f"Invalid OpenAI {action} response: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise ProviderError(self.provider_id, "invalid_response", f"Invalid OpenAI {action} response")
-        return payload
+                             retry_after=_retry_after(response))
 
     def list_models(self, timeout: float = 10.0) -> list[str]:
         """Model IDs the API key can use (``GET /v1/models``); the list carries no capabilities."""
@@ -500,10 +538,225 @@ class OpenAIProvider:
         return ModelResponse(provider=self.provider_id, model=request.model, decision=decision, info=info, **usage)
 
 
-_PROVIDERS = {OllamaProvider.provider_id: OllamaProvider, OpenAIProvider.provider_id: OpenAIProvider}
+class AnthropicProvider(_CloudProvider):
+    """Anthropic Messages API (``POST /v1/messages``, API version 2026-10-21) without provider-side state.
+
+    Structured outputs (``output_config.format``) require ``additionalProperties: false`` and fixed
+    keys on every object, so they cannot express Sentinel's free-form ``action.args`` or the optional,
+    mode-dependent decision fields. The provider therefore sends Sentinel's JSON-only contract unchanged
+    in ``system`` and validates the text answer with the shared ``parse_decision()``. Thinking blocks are
+    read separately from the text blocks that carry the decision; no tools are declared.
+    """
+
+    provider_id = "anthropic"
+    label = "Anthropic"
+    credential_env = "ANTHROPIC_API_KEY"
+    # Credentials go only to this official endpoint.
+    official_endpoint = "https://api.anthropic.com/v1"
+    api_version = "2026-10-21"
+    thinking_source = "thinking text (set thinking adaptive with thinking_display summarized to receive it)"
+    efforts = ("low", "medium", "high", "xhigh", "max")
+    thinking_types = ("adaptive", "disabled", "between_tools")
+    thinking_displays = ("summarized", "omitted")
+    # max_tokens is required by the API; the default is recorded with the run (thinking counts toward it).
+    default_max_tokens = 16_000
+    default_options: dict[str, Any] = {"max_tokens": default_max_tokens}
+    _QUOTA_CODES = {"enforced_spend_limit_reached", "contract_spend_limit_reached",
+                    "linked_organization_spend_limit_reached", "linked_organization_billing_unavailable"}
+    _SUPPORTED = "max_tokens, effort, thinking, thinking_display"
+
+    @classmethod
+    def validate_options(cls, options: Any) -> dict[str, Any]:
+        """Accept only the documented Messages API parameters this provider sends; reject everything else."""
+        if not isinstance(options, dict):
+            raise ProviderError(cls.provider_id, "configuration", "Anthropic parameters must be an object")
+        removed = sorted(set(options) & {"temperature", "top_p", "top_k"})
+        if removed:
+            raise ProviderError(cls.provider_id, "configuration",
+                                f"Unsupported Anthropic parameters: {', '.join(removed)} (removed in API version "
+                                f"{cls.api_version}; supported: {cls._SUPPORTED})")
+        unknown = sorted(set(options) - {"max_tokens", "effort", "thinking", "thinking_display"})
+        if unknown:
+            raise ProviderError(cls.provider_id, "configuration",
+                                f"Unsupported Anthropic parameters: {', '.join(unknown)} (supported: {cls._SUPPORTED})")
+        result = {key: value for key, value in options.items() if value is not None}
+        max_tokens = result.get("max_tokens")
+        if max_tokens is not None and not (isinstance(max_tokens, int) and not isinstance(max_tokens, bool)
+                                           and max_tokens >= 1):
+            raise ProviderError(cls.provider_id, "configuration", "max_tokens must be an integer >= 1")
+        for key, allowed in (("effort", cls.efforts), ("thinking", cls.thinking_types),
+                             ("thinking_display", cls.thinking_displays)):
+            if key in result and result[key] not in allowed:
+                raise ProviderError(cls.provider_id, "configuration", f"{key} must be one of {', '.join(allowed)}")
+        # Documented incompatible combinations; model-specific limits are reported by the API itself.
+        if "thinking_display" in result and result.get("thinking") != "adaptive":
+            raise ProviderError(cls.provider_id, "configuration", "thinking_display requires thinking adaptive")
+        if result.get("thinking") == "between_tools" and result.get("effort") in ("xhigh", "max"):
+            raise ProviderError(cls.provider_id, "configuration",
+                                "thinking between_tools accepts effort high or below")
+        return result
+
+    def model_options(self, configured: Any) -> dict[str, Any]:
+        """Project (``provider_options``) or run snapshot -> the parameters this run sends."""
+        if isinstance(configured, dict) and isinstance(configured.get("provider_options"), dict):
+            configured = configured["provider_options"]
+        options = self.validate_options(configured if isinstance(configured, dict) else {})
+        return {**self.default_options, **options}
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._key()}", "anthropic-version": self.api_version,
+                "User-Agent": f"reaper-ai/{_version}"}
+
+    def _http_error(self, response: httpx.Response, action: str) -> ProviderError:
+        status = response.status_code
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        error = error if isinstance(error, dict) else {}
+        message = error.get("message") if isinstance(error.get("message"), str) else response.text[:500]
+        error_type = str(error.get("type") or "")
+        details = error.get("details") if isinstance(error.get("details"), dict) else {}
+        code = str(details.get("error_code") or "")
+        detail = f"Anthropic {action} failed with HTTP {status}" + (f" ({code or error_type})" if code or error_type else "")
+        detail += f": {message}"
+        request_id = payload.get("request_id") if isinstance(payload, dict) else None
+        request_id = request_id or response.headers.get("request-id")
+        if isinstance(request_id, str) and request_id:
+            detail += f" (request_id {request_id})"
+        if status == 401:
+            kind, disposition = "authentication", "fail"
+        elif status == 402 or code in self._QUOTA_CODES:
+            kind, disposition = "quota", "fail"
+        elif status == 403 or code == "organization_on_hold":
+            kind, disposition = "permission", "fail"
+        elif status == 404:
+            kind, disposition = "model_unavailable", "fail"
+        elif status == 400 and "prompt is too long" in message.lower():
+            # The only documented signal for an input beyond the context window.
+            kind, disposition = "context_overflow", "fail"
+        elif status in (400, 413, 422):
+            kind, disposition = "invalid_request", "fail"
+        elif status == 429:
+            kind, disposition = "rate_limit", "retry"
+        elif status == 529 or error_type == "overloaded_error":
+            kind, disposition = "overloaded", "retry"
+        elif status in (408, 409) or status >= 500:
+            kind, disposition = "server", "retry"
+        else:
+            kind, disposition = "http", "fail"
+        if disposition == "retry" and response.headers.get("x-should-retry", "").lower() == "false":
+            disposition = "fail"
+        return ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
+                             retry_after=_retry_after(response))
+
+    def list_models(self, timeout: float = 10.0) -> list[str]:
+        """Model IDs the key can use (``GET /v1/models``, active and deprecated models, all pages)."""
+        ids: list[str] = []
+        params: dict[str, Any] = {"limit": 1000}
+        for _ in range(20):
+            payload = self._send("GET", "/models", timeout, "models request", params=params)
+            data = payload.get("data")
+            if not isinstance(data, list):
+                raise ProviderError(self.provider_id, "invalid_response",
+                                    "Invalid Anthropic models response: no data list")
+            ids += [item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
+            last_id = payload.get("last_id")
+            if payload.get("has_more") is not True or not isinstance(last_id, str) or not last_id:
+                break
+            params = {"limit": 1000, "after_id": last_id}
+        return sorted(set(ids), key=str.casefold)
+
+    @staticmethod
+    def _usage(payload: dict) -> dict[str, int | None]:
+        """Anthropic's ``input_tokens`` excludes cache writes and reads; the total input is their sum.
+
+        The cache fields are kept as reported parts of that total and are not equated with OpenAI's
+        ``cached_tokens``; ``thinking_tokens`` is documented as part of ``output_tokens``.
+        """
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+        uncached = _token_count(usage.get("input_tokens"))
+        creation = _token_count(usage.get("cache_creation_input_tokens"))
+        read = _token_count(usage.get("cache_read_input_tokens"))
+        return {"input_tokens": None if uncached is None else uncached + (creation or 0) + (read or 0),
+                "output_tokens": _token_count(usage.get("output_tokens")),
+                "cache_creation_input_tokens": creation, "cache_read_input_tokens": read,
+                "reasoning_tokens": _token_count(details.get("thinking_tokens"))}
+
+    def request_body(self, request: ModelRequest) -> dict[str, Any]:
+        try:
+            options = self.model_options(request.options)
+        except ProviderError as exc:
+            exc.disposition = "fail"
+            raise
+        body: dict[str, Any] = {
+            "model": request.model,
+            "max_tokens": options["max_tokens"],
+            # Sentinel's full system prompt and the full decision context; no tools, no prefill.
+            "system": request.system,
+            "messages": [{"role": "user", "content": request.user}],
+        }
+        if "thinking" in options:
+            body["thinking"] = {"type": options["thinking"]}
+            if "thinking_display" in options:
+                body["thinking"]["display"] = options["thinking_display"]
+        if "effort" in options:
+            body["output_config"] = {"effort": options["effort"]}
+        return body
+
+    @staticmethod
+    def _unfenced(text: str) -> str:
+        """Without a JSON format constraint, accept one Markdown code fence around the whole answer."""
+        stripped = text.strip()
+        match = re.fullmatch(r"```[A-Za-z]*\n(.*)\n```", stripped, flags=re.DOTALL)
+        return match.group(1) if match else text
+
+    def decide(self, request: ModelRequest) -> ModelResponse:
+        payload = self._send("POST", "/messages", request.effective_timeout(), "messages request",
+                             self.request_body(request))
+        usage = self._usage(payload)
+        texts, thoughts = [], []
+        for block in payload.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                texts.append(block["text"])
+            elif isinstance(block, dict) and block.get("type") == "thinking" and isinstance(block.get("thinking"), str):
+                thoughts.append(block["thinking"])
+        thinking = "\n\n".join(item for item in thoughts if item)
+
+        def failure(kind: str, message: str, disposition: str = "observe") -> ProviderError:
+            error = ProviderError(self.provider_id, kind, message, disposition=disposition)
+            error.usage, error.thinking = usage, thinking
+            return error
+
+        stop_reason = payload.get("stop_reason")
+        if stop_reason == "refusal":
+            details = payload.get("stop_details") if isinstance(payload.get("stop_details"), dict) else {}
+            category = details.get("category") or "unspecified"
+            raise failure("refusal", f"Anthropic model refused ({category}): {str(details.get('explanation') or '')[:500]}")
+        if stop_reason == "model_context_window_exceeded":
+            raise failure("context_overflow", "Anthropic response stopped at the model's context window", "fail")
+        if stop_reason in ("max_tokens", "pause_turn"):
+            raise failure("incomplete", f"Anthropic response incomplete: {stop_reason}")
+        if stop_reason not in ("end_turn", "stop_sequence"):
+            raise failure("invalid_response", f"Unexpected Anthropic stop_reason: {stop_reason}")
+        try:
+            decision = parse_decision(self.provider_id, self._unfenced("".join(texts)) if texts else None)
+        except ProviderError as exc:
+            exc.usage, exc.thinking = usage, thinking
+            raise
+        info = {key: payload[key] for key in ("model", "stop_reason") if key in payload}
+        return ModelResponse(provider=self.provider_id, model=request.model, decision=decision, thinking=thinking,
+                             info=info, **usage)
 
 
-def get_provider(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None = None) -> OllamaProvider | OpenAIProvider:
+_PROVIDERS = {OllamaProvider.provider_id: OllamaProvider, OpenAIProvider.provider_id: OpenAIProvider,
+              AnthropicProvider.provider_id: AnthropicProvider}
+
+
+def get_provider(provider_id: str = DEFAULT_PROVIDER,
+                 endpoint: str | None = None) -> OllamaProvider | OpenAIProvider | AnthropicProvider:
     """Return the provider for an ID; an unknown ID is an explicit error, never a fallback.
 
     ``endpoint`` overrides the provider's default base URL (Ollama: ``REAPER_OLLAMA_URL``).

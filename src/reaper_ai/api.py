@@ -308,7 +308,8 @@ class ProjectCreateRequest(BaseModel):
     # Model provider and optional endpoint (default: the provider's own, e.g. REAPER_OLLAMA_URL).
     provider: str = Field(default=DEFAULT_PROVIDER, min_length=1, max_length=64)
     provider_endpoint: str | None = Field(default=None, max_length=2_000)
-    # Provider-specific model parameters (OpenAI: max_output_tokens, reasoning_effort, temperature, top_p).
+    # Provider-specific model parameters (OpenAI: max_output_tokens, reasoning_effort, temperature, top_p;
+    # Anthropic: max_tokens, effort, thinking, thinking_display).
     provider_options: dict[str, Any] = Field(default_factory=dict)
 
 

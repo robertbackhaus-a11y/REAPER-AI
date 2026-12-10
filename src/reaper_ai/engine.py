@@ -19,8 +19,8 @@ from langgraph.graph import END, START, StateGraph
 from reaper_ai.agent import AgentState, dispatch_tool, new_agent_state
 from reaper_ai.mcp_client import discover_mcp_tools
 from reaper_ai.persistence import StorageError, Store
-from reaper_ai.providers import (DEFAULT_PROVIDER, ModelRequest, ProviderError, ProviderTimeout, get_provider,
-                                 take_credentials)
+from reaper_ai.providers import (DEFAULT_PROVIDER, USAGE_PART_KEYS, ModelRequest, ProviderError, ProviderTimeout,
+                                 get_provider, take_credentials)
 
 # The run's provider configuration, set by the API from the run record (start and recovery).
 # Without it (direct CLI use) the engine keeps the previous default: Ollama.
@@ -243,13 +243,13 @@ def ask_json(system: str, user: str) -> dict[str, Any]:
 def _record_usage(metrics: dict[str, Any] | None, usage: dict[str, int | None]) -> dict[str, Any]:
     """Add the reported usage to the run totals; unreported values are never counted as zero.
 
-    ``cached_input_tokens`` and ``reasoning_tokens`` are parts of the input and output totals and
-    are kept separately, never added to them. Returns the ``model_activity`` usage fields.
+    The ``USAGE_PART_KEYS`` (cached, cache creation/read, and reasoning tokens) are parts of the
+    input and output totals and are kept separately, never added to them. Returns the ``model_activity`` usage fields.
     """
     reported = usage.get("input_tokens") is not None and usage.get("output_tokens") is not None
     fields: dict[str, Any] = {"input_tokens": usage.get("input_tokens") or 0,
                               "output_tokens": usage.get("output_tokens") or 0, "usage_reported": reported}
-    for key in ("cached_input_tokens", "reasoning_tokens"):
+    for key in USAGE_PART_KEYS:
         if usage.get(key) is not None:
             fields[key] = usage[key]
     if metrics is not None:
@@ -257,7 +257,7 @@ def _record_usage(metrics: dict[str, Any] | None, usage: dict[str, int | None]) 
         metrics["output_tokens"] += fields["output_tokens"]
         if not reported:
             metrics["calls_without_usage"] = metrics.get("calls_without_usage", 0) + 1
-        for key in ("cached_input_tokens", "reasoning_tokens"):
+        for key in USAGE_PART_KEYS:
             if key in fields:
                 metrics[key] = (metrics.get(key) or 0) + fields[key]
     return fields
@@ -282,7 +282,7 @@ def _wait_before_retry(metrics: dict[str, Any] | None, exc: ProviderError) -> No
 def _run_usage(metrics: dict[str, Any], started: float) -> dict[str, Any]:
     usage = {"model_calls": metrics["model_calls"], "input_tokens": metrics["input_tokens"],
              "output_tokens": metrics["output_tokens"]}
-    for key in ("cached_input_tokens", "reasoning_tokens", "calls_without_usage"):
+    for key in (*USAGE_PART_KEYS, "calls_without_usage"):
         if metrics.get(key):
             usage[key] = metrics[key]
     usage["elapsed_seconds"] = round(time.monotonic() - started, 1)
