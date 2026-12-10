@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Robert Backhaus
 
+import isolated_data  # noqa: F401  -- before reaper_ai: isolated REAPER_DATA_DIR
 import json
 import shutil
 import sqlite3
@@ -16,7 +17,7 @@ from reaper_ai.persistence import Store
 
 class ProjectKindTests(unittest.TestCase):
     def setUp(self):
-        self.directory = Path(tempfile.mkdtemp(prefix="reaper-ai-kinds-", dir=Path.cwd()))
+        self.directory = Path(tempfile.mkdtemp(prefix="reaper-ai-kinds-", dir=isolated_data.DATA_DIR))
         self.previous = (api._store, api._runs, api._active, api._procs)
         api._store = Store(self.directory / "reaper-ai.sqlite3")
         api._runs, api._active, api._procs = {}, None, {}

@@ -245,6 +245,12 @@ class Store:
         Store._add_column(connection, "projects", "kind", "TEXT NOT NULL DEFAULT 'coding'")
         # Sequential task list: 'running' lets a finished task start the next open one.
         Store._add_column(connection, "projects", "task_queue_state", "TEXT NOT NULL DEFAULT 'stopped'")
+        # Model provider (v1.2.0): existing projects and runs without one are Ollama. A NULL
+        # endpoint means the provider default (Ollama: REAPER_OLLAMA_URL). Credentials are never stored.
+        Store._add_column(connection, "projects", "provider", "TEXT NOT NULL DEFAULT 'ollama'")
+        Store._add_column(connection, "projects", "provider_endpoint", "TEXT")
+        Store._add_column(connection, "runs", "provider", "TEXT")
+        Store._add_column(connection, "runs", "provider_endpoint", "TEXT")
         connection.execute("CREATE INDEX IF NOT EXISTS conversations_project_updated ON conversations(project_id, updated_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS runs_project_started ON runs(project_id, started_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS durable_memory_project_created ON durable_memory(project_id, created_at DESC)")
@@ -333,7 +339,8 @@ class Store:
                        top_p: float = _DEFAULT_MODEL_OPTIONS["top_p"],
                        top_k: int = _DEFAULT_MODEL_OPTIONS["top_k"],
                        num_ctx: int = _DEFAULT_MODEL_OPTIONS["num_ctx"],
-                       mcp_servers: list[str] | None = None, kind: str = "coding") -> dict:
+                       mcp_servers: list[str] | None = None, kind: str = "coding",
+                       provider: str = "ollama", provider_endpoint: str | None = None) -> dict:
         if kind not in PROJECT_KINDS:
             raise StorageError(f"Unsupported project kind: {kind}")
         if kind == "coding" and not workspace:
@@ -343,12 +350,13 @@ class Store:
                    "workspace": workspace if kind == "coding" else "", "kind": kind, "description": description, "system_prompt": system_prompt,
                    "model": model, "temperature": temperature, "top_p": top_p, "top_k": top_k,
                    "num_ctx": num_ctx, "mcp_servers_json": self._json(list(mcp_servers or [])),
+                   "provider": provider, "provider_endpoint": provider_endpoint or None,
                    "created_at": now, "updated_at": now}
         try:
             with self._connect() as connection:
                 connection.execute(
-                    "INSERT INTO projects(project_id, name, workspace, kind, description, system_prompt, model, temperature, top_p, top_k, num_ctx, mcp_servers_json, created_at, updated_at) "
-                    "VALUES(:project_id, :name, :workspace, :kind, :description, :system_prompt, :model, :temperature, :top_p, :top_k, :num_ctx, :mcp_servers_json, :created_at, :updated_at)",
+                    "INSERT INTO projects(project_id, name, workspace, kind, description, system_prompt, model, temperature, top_p, top_k, num_ctx, mcp_servers_json, provider, provider_endpoint, created_at, updated_at) "
+                    "VALUES(:project_id, :name, :workspace, :kind, :description, :system_prompt, :model, :temperature, :top_p, :top_k, :num_ctx, :mcp_servers_json, :provider, :provider_endpoint, :created_at, :updated_at)",
                     project,
                 )
         except sqlite3.Error as exc:
@@ -381,8 +389,12 @@ class Store:
 
     def update_project(self, project_id: str, **changes: Any) -> dict | None:
         fields = {key: value for key, value in changes.items() if key in {
-            "name", "workspace", "description", "system_prompt", "model", "temperature", "top_p", "top_k", "num_ctx"
+            "name", "workspace", "description", "system_prompt", "model", "temperature", "top_p", "top_k", "num_ctx",
+            "provider"
         } and value is not None}
+        if changes.get("provider_endpoint") is not None:
+            # An empty endpoint returns to the provider default.
+            fields["provider_endpoint"] = changes["provider_endpoint"] or None
         if changes.get("mcp_servers") is not None:
             fields["mcp_servers_json"] = self._json(list(changes["mcp_servers"]))
         if not fields:
@@ -998,6 +1010,7 @@ class Store:
             "run_id": entry["run_id"], "conversation_id": entry.get("conversation_id"),
             "project_id": entry.get("project_id"), "workspace": entry["workspace"], "model": entry["model"], "task": entry["task"],
             "model_options_json": self._json(entry.get("model_options")) if entry.get("model_options") is not None else None,
+            "provider": entry.get("provider") or "ollama", "provider_endpoint": entry.get("provider_endpoint"),
             "project_system_prompt": entry.get("project_system_prompt"),
             "timeout_seconds": entry.get("timeout", 660), "status": entry["status"],
             "started_at": entry["started_at"], "finished_at": entry.get("finished_at"),
@@ -1006,9 +1019,9 @@ class Store:
         try:
             with self._connect() as connection:
                 connection.execute(
-                    "INSERT INTO runs(run_id, conversation_id, project_id, workspace, model, model_options_json, project_system_prompt, task, timeout_seconds, status, "
+                    "INSERT INTO runs(run_id, conversation_id, project_id, workspace, model, model_options_json, provider, provider_endpoint, project_system_prompt, task, timeout_seconds, status, "
                     "started_at, finished_at, exit_code, result_json) VALUES(:run_id, :conversation_id, :project_id, :workspace, "
-                    ":model, :model_options_json, :project_system_prompt, :task, :timeout_seconds, :status, :started_at, :finished_at, :exit_code, :result_json)",
+                    ":model, :model_options_json, :provider, :provider_endpoint, :project_system_prompt, :task, :timeout_seconds, :status, :started_at, :finished_at, :exit_code, :result_json)",
                     values,
                 )
         except sqlite3.Error as exc:
@@ -1158,6 +1171,9 @@ class Store:
         item["timeout"] = item.pop("timeout_seconds")
         item["result"] = cls._decoded(item.pop("result_json"))
         item["model_options"] = cls._decoded(item.pop("model_options_json", None))
+        # Historical runs recorded no provider; they ran on Ollama.
+        item["provider"] = item.get("provider") or "ollama"
+        item.setdefault("provider_endpoint", None)
         return item
 
     def get_run(self, run_id: str) -> dict | None:

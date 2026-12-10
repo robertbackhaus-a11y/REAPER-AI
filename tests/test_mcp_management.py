@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Robert Backhaus
 
+import isolated_data  # noqa: F401  -- before reaper_ai: isolated REAPER_DATA_DIR
 import json
 import os
 import unittest
@@ -15,12 +16,12 @@ from reaper_ai.persistence import Store
 
 class MCPManagementTests(unittest.TestCase):
     def setUp(self):
-        self.config = Path.cwd() / f".reaper-ai-test-mcp-{uuid.uuid4().hex}.json"
+        self.config = Path(isolated_data.DATA_DIR) / f".reaper-ai-test-mcp-{uuid.uuid4().hex}.json"
         self.config.write_text(json.dumps({"keep": 1, "mcpServers": {
             "github": {"command": "npx", "args": ["-y", "server-github"]},
             "searxng": {"url": "http://127.0.0.1:9/mcp", "disabled": True},
         }}), encoding="utf-8")
-        self.db = Path.cwd() / f".reaper-ai-test-{uuid.uuid4().hex}.sqlite3"
+        self.db = Path(isolated_data.DATA_DIR) / f".reaper-ai-test-{uuid.uuid4().hex}.sqlite3"
         self.environment = patch.dict(os.environ, {"REAPER_MCP_CONFIG": str(self.config)})
         self.environment.start()
         os.environ.pop(mcp_client.SELECTION_ENV, None)

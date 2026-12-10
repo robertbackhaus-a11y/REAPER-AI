@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Robert Backhaus
 
+import isolated_data  # noqa: F401  -- before reaper_ai: isolated REAPER_DATA_DIR
 import unittest
 import uuid
 import sqlite3
@@ -12,7 +13,7 @@ from reaper_ai.repository_index import refresh_project_index
 
 class StoreTests(unittest.TestCase):
     def setUp(self):
-        self.path = Path.cwd() / f".reaper-ai-test-{uuid.uuid4().hex}.sqlite3"
+        self.path = Path(isolated_data.DATA_DIR) / f".reaper-ai-test-{uuid.uuid4().hex}.sqlite3"
 
     def tearDown(self):
         for suffix in ("", "-shm", "-wal"):
@@ -150,6 +151,27 @@ class StoreTests(unittest.TestCase):
         migrated.add_memory(content="Second only", kind="user_decision", workspace="C:/same", project_id=second["project_id"], verification="user_confirmed")
         self.assertEqual(migrated.list_memory(project_id=first["project_id"])[0]["content"], "First only")
         self.assertEqual(migrated.list_memory(project_id=second["project_id"])[0]["content"], "Second only")
+
+    def test_v110_database_gains_provider_columns_and_reads_old_rows_as_ollama(self):
+        store = Store(self.path)
+        project = store.create_project(name="Old", workspace="C:/projects/old", model="local-model")
+        store.create_run({"run_id": "old-run", "project_id": project["project_id"], "workspace": "C:/projects/old",
+                          "model": "local-model", "task": "t", "timeout": 60, "status": "interrupted",
+                          "started_at": "2026-12-01T10:00:00+00:00"})
+        # Reduce the schema to v1.1.0, which had no provider columns.
+        connection = sqlite3.connect(self.path)
+        try:
+            for table in ("projects", "runs"):
+                for column in ("provider", "provider_endpoint"):
+                    connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+            connection.commit()
+        finally:
+            connection.close()
+        migrated = Store(self.path)
+        self.assertEqual((migrated.get_project(project["project_id"])["provider"],
+                          migrated.get_project(project["project_id"])["provider_endpoint"]), ("ollama", None))
+        self.assertEqual((migrated.get_run("old-run")["provider"], migrated.get_run("old-run")["model"]),
+                         ("ollama", "local-model"))
 
     def test_project_repository_index_is_incremental_and_project_scoped(self):
         store = Store(self.path)

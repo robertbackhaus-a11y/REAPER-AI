@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Robert Backhaus
 
+import isolated_data  # noqa: F401  -- before reaper_ai: isolated REAPER_DATA_DIR
 import subprocess
 import unittest
 from unittest.mock import patch

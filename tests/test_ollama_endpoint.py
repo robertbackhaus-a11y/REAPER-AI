@@ -2,6 +2,7 @@
 
 """The Ollama endpoint defaults to 127.0.0.1:11434 and follows REAPER_OLLAMA_URL."""
 
+import isolated_data  # noqa: F401  -- before reaper_ai: isolated REAPER_DATA_DIR
 import json
 import os
 import subprocess
@@ -18,7 +19,7 @@ PROBE = ("import json; from reaper_ai import api, engine, providers; p = provide
 
 def endpoints(value=None):
     """Import api and engine in a fresh interpreter with an isolated data directory."""
-    with tempfile.TemporaryDirectory(dir=Path.cwd()) as data_dir:
+    with tempfile.TemporaryDirectory(dir=isolated_data.DATA_DIR) as data_dir:
         env = {**os.environ, "REAPER_DATA_DIR": data_dir, "PYTHONPATH": str(SRC)}
         env.pop("REAPER_OLLAMA_URL", None)
         if value is not None:

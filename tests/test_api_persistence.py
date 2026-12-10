@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Robert Backhaus
 
+import isolated_data  # noqa: F401  -- before reaper_ai: isolated REAPER_DATA_DIR
 import unittest
 import uuid
 import json
@@ -13,8 +14,8 @@ from reaper_ai.persistence import Store
 
 class ApiPersistenceTests(unittest.TestCase):
     def setUp(self):
-        self.path = Path.cwd() / f".reaper-ai-test-{uuid.uuid4().hex}.sqlite3"
-        self.log_path = Path.cwd() / f".reaper-ai-test-{uuid.uuid4().hex}.log"
+        self.path = Path(isolated_data.DATA_DIR) / f".reaper-ai-test-{uuid.uuid4().hex}.sqlite3"
+        self.log_path = Path(isolated_data.DATA_DIR) / f".reaper-ai-test-{uuid.uuid4().hex}.log"
         self.previous_store = api._store
         self.previous_runs = api._runs
         self.previous_active = api._active
@@ -81,6 +82,55 @@ class ApiPersistenceTests(unittest.TestCase):
         self.assertEqual(response["status"], "running")
         self.assertEqual(captured["env"]["REAPER_RESUME"], "1")
         self.assertEqual(api._store.get_run("resume-api")["status"], "running")
+        # A historical run without a provider resumes on Ollama with the previous default options.
+        self.assertEqual(captured["env"]["REAPER_PROVIDER"], "ollama")
+        self.assertEqual(json.loads(captured["env"]["REAPER_MODEL_OPTIONS"]),
+                         {"temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16384})
+
+    def test_recovery_restores_the_runs_provider_configuration_after_project_changes(self):
+        project = api._store.create_project(name="Recovered", workspace="C:/project", model="model-a",
+                                            temperature=0.3, top_p=0.7, top_k=12, num_ctx=8192)
+        envs, listed = [], []
+
+        class Process:
+            pid = 4321
+
+        def fake_popen(*args, **kwargs):
+            envs.append(kwargs["env"])
+            return Process()
+
+        def installed(provider_id="ollama", endpoint=None):
+            listed.append((provider_id, endpoint))
+            return ["model-a", "model-b"]
+
+        with patch.object(api, "_is_windows", return_value=True), patch.object(api, "_validate_workspace", return_value=Path("C:/project")), \
+             patch.object(api, "_installed_models", side_effect=installed), \
+             patch.dict(api.os.environ, {"REAPER_OLLAMA_URL": "http://127.0.0.1:11434"}), \
+             patch.object(api.subprocess, "Popen", side_effect=fake_popen), patch.object(api.threading, "Thread"):
+            run = api.start_run(api.StartRequest(project_id=project["project_id"], task="Inspect"))
+            stored = api._store.get_run(run["run_id"])
+            self.assertEqual((stored["provider"], stored["provider_endpoint"], stored["model"]), ("ollama", "http://127.0.0.1:11434", "model-a"))
+            self.assertEqual(stored["model_options"], {"temperature": 0.3, "top_p": 0.7, "top_k": 12, "num_ctx": 8192})
+            # The API restarts, the run was interrupted, and the project settings change meanwhile.
+            api._store.update_run_status(run["run_id"], "interrupted")
+            api._runs, api._active = {}, None
+            api._store.save_checkpoint(run["run_id"], stage="agent_observe", next_stage="agent_decide",
+                                       state={"workspace": run["workspace"], "agent": {"observations": []}},
+                                       stage_result={"status": "agent_observed"})
+            api.os.environ["REAPER_OLLAMA_URL"] = "http://198.51.100.7:11434"  # global default changes too
+            api.update_project(project["project_id"], api.ProjectUpdateRequest(
+                model="model-b", temperature=0.9, num_ctx=32768, provider_endpoint="http://192.0.2.1:11434/"))
+            self.assertEqual(api._store.get_project(project["project_id"])["provider_endpoint"], "http://192.0.2.1:11434")
+            api.resume_run(run["run_id"])
+        resumed = envs[-1]
+        self.assertEqual(listed[-1], ("ollama", "http://127.0.0.1:11434"))
+        self.assertEqual((resumed["REAPER_PROVIDER"], resumed["REAPER_MODEL"]), ("ollama", "model-a"))
+        self.assertEqual(resumed["REAPER_PROVIDER_ENDPOINT"], "http://127.0.0.1:11434")
+        self.assertEqual(json.loads(resumed["REAPER_MODEL_OPTIONS"]),
+                         {"temperature": 0.3, "top_p": 0.7, "top_k": 12, "num_ctx": 8192})
+        with self.assertRaises(api.HTTPException) as unknown:
+            api.update_project(project["project_id"], api.ProjectUpdateRequest(provider="openai"))
+        self.assertEqual(unknown.exception.status_code, 422)
 
     def test_project_run_uses_its_stored_model_snapshot(self):
         project = api._store.create_project(

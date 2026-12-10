@@ -2,6 +2,7 @@
 
 """The provider-neutral model call keeps the Ollama wire protocol, token usage, and error handling."""
 
+import isolated_data  # noqa: F401  -- before reaper_ai: isolated REAPER_DATA_DIR
 import json
 import time
 import unittest

@@ -21,8 +21,13 @@ from pydantic import BaseModel, Field
 
 from reaper_ai import __version__, mcp_client, tools
 from reaper_ai.persistence import StorageError, Store
-from reaper_ai.providers import ProviderError, get_provider
+from reaper_ai.providers import (DEFAULT_PROVIDER, ProviderError, credential_environment, get_provider,
+                                 take_credentials, validate_endpoint)
 from reaper_ai.repository_index import RepositoryIndexError, refresh_project_index
+
+# Provider credentials leave the API's environment before any child process starts; only a
+# run whose provider needs one passes it on to its supervisor and engine (_engine_environment).
+take_credentials()
 
 app = FastAPI(title="REAPER-AI", version=__version__)
 _lock = threading.Lock()
@@ -224,13 +229,41 @@ def health():
             "storage_error": _startup_storage_error}
 
 
-def _installed_models() -> list[str]:
-    # The default provider (Ollama, REAPER_OLLAMA_URL) lists the models; the engine child uses the same provider.
-    provider = get_provider()
+def _provider_or_422(provider_id: str, endpoint: str | None = None, *, credential: bool = False):
+    """Resolve a configured provider; unknown IDs, bad endpoints and missing credentials fail explicitly."""
+    try:
+        provider = get_provider(provider_id, endpoint)
+        if credential:
+            credential_environment(provider_id)
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return provider
+
+
+def _installed_models(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None = None) -> list[str]:
+    # The run's provider and endpoint list the models; the engine child uses the same configuration.
+    provider = _provider_or_422(provider_id, endpoint)
     try:
         return provider.list_models()
     except ProviderError as exc:
         raise HTTPException(status_code=503, detail=f"{provider.label} models unavailable: {exc}") from exc
+
+
+def _engine_environment(provider_id: str, endpoint: str | None, model: str, model_options: dict) -> dict[str, str]:
+    """Supervisor and engine environment with the run's own model configuration.
+
+    The API environment no longer holds provider credentials; only the credential of the
+    run's provider is added, so other providers' keys never reach the run's processes.
+    """
+    env = os.environ.copy()
+    env.update(credential_environment(provider_id))
+    env["REAPER_PROVIDER"] = provider_id
+    env.pop("REAPER_PROVIDER_ENDPOINT", None)
+    if endpoint:
+        env["REAPER_PROVIDER_ENDPOINT"] = endpoint
+    env["REAPER_MODEL"] = model
+    env["REAPER_MODEL_OPTIONS"] = json.dumps(model_options, separators=(",", ":"))
+    return env
 
 
 @app.get("/models")
@@ -255,6 +288,9 @@ class ProjectCreateRequest(BaseModel):
     top_k: int = Field(default=40, ge=1, le=500)
     num_ctx: int = Field(default=16_384, ge=1_024, le=131_072)
     mcp_servers: list[str] = Field(default_factory=list, max_length=200)
+    # Model provider and optional endpoint (default: the provider's own, e.g. REAPER_OLLAMA_URL).
+    provider: str = Field(default=DEFAULT_PROVIDER, min_length=1, max_length=64)
+    provider_endpoint: str | None = Field(default=None, max_length=2_000)
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -268,6 +304,9 @@ class ProjectUpdateRequest(BaseModel):
     top_k: int | None = Field(default=None, ge=1, le=500)
     num_ctx: int | None = Field(default=None, ge=1_024, le=131_072)
     mcp_servers: list[str] | None = Field(default=None, max_length=200)
+    provider: str | None = Field(default=None, min_length=1, max_length=64)
+    # "" returns to the provider's default endpoint.
+    provider_endpoint: str | None = Field(default=None, max_length=2_000)
 
 
 class EditorFileRequest(BaseModel):
@@ -371,8 +410,11 @@ def create_project(request: ProjectCreateRequest):
     else:
         workspace = ""
     servers = _validate_mcp_selection(request.mcp_servers)
+    _provider_or_422(request.provider, request.provider_endpoint)
+    endpoint = validate_endpoint(request.provider, request.provider_endpoint)
     try:
-        return _store.create_project(**{**request.model_dump(), "workspace": workspace, "mcp_servers": servers})
+        return _store.create_project(**{**request.model_dump(), "workspace": workspace, "mcp_servers": servers,
+                                        "provider_endpoint": endpoint})
     except StorageError as exc:
         raise _storage_failure(exc) from exc
 
@@ -394,6 +436,13 @@ def update_project(project_id: str, request: ProjectUpdateRequest):
         changes["workspace"] = str(_validate_workspace(changes["workspace"]))
     if changes.get("mcp_servers") is not None:
         changes["mcp_servers"] = _validate_mcp_selection(changes["mcp_servers"])
+    if changes.get("provider") is not None or changes.get("provider_endpoint") is not None:
+        provider_id = changes.get("provider") or existing["provider"]
+        endpoint = changes["provider_endpoint"] if changes.get("provider_endpoint") is not None \
+            else existing.get("provider_endpoint")
+        _provider_or_422(provider_id, endpoint)
+        if changes.get("provider_endpoint") is not None:
+            changes["provider_endpoint"] = validate_endpoint(provider_id, endpoint) or ""
     try:
         project = _store.update_project(project_id, **changes)
     except StorageError as exc:
@@ -882,15 +931,21 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
     general_chat = not _is_coding(project) and not (project is None and request.workspace)
     if _is_coding(project) and root.is_dir():
         _refresh_index(project)
-    # Resolve the model at the start of each run. Never silently use another
-    # model if the requested one is missing.
-    available = _installed_models()
+    # Resolve provider and model at the start of each run and record them with the run.
+    # Never silently use another provider or model if the configured one is unavailable.
+    provider_id = (project.get("provider") if project else None) or DEFAULT_PROVIDER
+    provider_endpoint = project.get("provider_endpoint") if project else None
+    provider = _provider_or_422(provider_id, provider_endpoint, credential=True)
+    # Record the actually resolved endpoint, so recovery is independent of later changes to the
+    # project endpoint or the global default (Ollama: REAPER_OLLAMA_URL).
+    provider_endpoint = provider.base_url
+    available = _installed_models(provider_id, provider_endpoint)
     default = "qwen3.6:35b"
     model = project["model"] if project else request.model or default
     if model not in available:
         raise HTTPException(status_code=422, detail=f"Model not installed: {model}")
-    model_options = ({key: project[key] for key in ("temperature", "top_p", "top_k", "num_ctx")}
-                     if project else {"temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16_384})
+    # The provider keeps its own parameters from the project (Ollama: its decision options and defaults).
+    model_options = provider.model_options(project)
     project_system_prompt = project["system_prompt"] if project else ""
     run_id = uuid.uuid4().hex[:12]
     log_path = Path(tempfile.gettempdir()) / f"reaper-api-{run_id}.log"
@@ -912,7 +967,8 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
             prior_context = _store.relevant_context(conversation["id"])
             durable_memory = _store.relevant_memory(str(root), project_id=request.project_id)
             entry = {"run_id": run_id, "conversation_id": conversation["id"], "project_id": request.project_id,
-                     "workspace": str(root), "model": model, "model_options": model_options,
+                     "workspace": str(root), "provider": provider_id, "provider_endpoint": provider_endpoint,
+                     "model": model, "model_options": model_options,
                      "project_system_prompt": project_system_prompt, "task": request.task, "timeout": request.timeout,
                      "status": "running",
                      "started_at": _utc(), "finished_at": None, "exit_code": None, "result": None,
@@ -936,9 +992,7 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
                "--task", engine_task, "--timeout", str(request.timeout)]
         try:
             with log_path.open("wb") as output:
-                env = os.environ.copy()
-                env["REAPER_MODEL"] = model
-                env["REAPER_MODEL_OPTIONS"] = json.dumps(model_options, separators=(",", ":"))
+                env = _engine_environment(provider_id, provider_endpoint, model, model_options)
                 env["REAPER_PROJECT_SYSTEM_PROMPT"] = project_system_prompt
                 env["REAPER_API_RUN_ID"] = run_id
                 env.update(_task_mode_environment(request.task, request.project_id, queue_task))
@@ -1033,8 +1087,12 @@ def resume_run(run_id: str):
     if not can_resume:
         raise HTTPException(status_code=409, detail=f"Recovery is unavailable: {reason}")
     root = _validate_workspace(entry["workspace"])
-    if entry["model"] not in _installed_models():
+    # Recovery uses the run's recorded provider configuration, never the project's current one.
+    provider_id = entry.get("provider") or DEFAULT_PROVIDER
+    provider = _provider_or_422(provider_id, entry.get("provider_endpoint"), credential=True)
+    if entry["model"] not in _installed_models(provider_id, entry.get("provider_endpoint")):
         raise HTTPException(status_code=422, detail=f"Model not installed: {entry['model']}")
+    model_options = provider.model_options(entry.get("model_options"))
     try:
         project = _store.get_project(entry["project_id"]) if entry.get("project_id") else None
     except StorageError as exc:
@@ -1048,11 +1106,7 @@ def resume_run(run_id: str):
         try:
             _store.resume_run(run_id)
             with log_path.open("wb") as output:
-                env = os.environ.copy()
-                env["REAPER_MODEL"] = entry["model"]
-                env["REAPER_MODEL_OPTIONS"] = json.dumps(entry.get("model_options") or {
-                    "temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16_384
-                }, separators=(",", ":"))
+                env = _engine_environment(provider_id, entry.get("provider_endpoint"), entry["model"], model_options)
                 env["REAPER_PROJECT_SYSTEM_PROMPT"] = entry.get("project_system_prompt") or ""
                 env.update(_task_mode_environment(entry["task"], entry.get("project_id"),
                                                   _store.task_for_run(run_id)))

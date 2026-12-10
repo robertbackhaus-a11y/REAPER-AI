@@ -19,10 +19,13 @@ from langgraph.graph import END, START, StateGraph
 from reaper_ai.agent import AgentState, dispatch_tool, new_agent_state
 from reaper_ai.mcp_client import discover_mcp_tools
 from reaper_ai.persistence import StorageError, Store
-from reaper_ai.providers import DEFAULT_PROVIDER, ModelRequest, ProviderError, ProviderTimeout, get_provider
+from reaper_ai.providers import (DEFAULT_PROVIDER, ModelRequest, ProviderError, ProviderTimeout, get_provider,
+                                 take_credentials)
 
-# Ollama is the only provider (L02); per-project provider selection is a later package.
-PROVIDER = DEFAULT_PROVIDER
+# The run's provider configuration, set by the API from the run record (start and recovery).
+# Without it (direct CLI use) the engine keeps the previous default: Ollama.
+PROVIDER = os.environ.get("REAPER_PROVIDER", "").strip() or DEFAULT_PROVIDER
+PROVIDER_ENDPOINT = os.environ.get("REAPER_PROVIDER_ENDPOINT", "").strip() or None
 MODEL = os.environ.get("REAPER_MODEL", "qwen3.6:35b")
 MAX_WALL_SECONDS = 600
 _MODEL_CALL_TIMEOUT_SECONDS = 300.0
@@ -212,7 +215,7 @@ def ask_json(system: str, user: str) -> dict[str, Any]:
     if metrics is not None:
         metrics["model_calls"] += 1
         remaining = metrics["deadline"] - time.monotonic()
-    provider = get_provider(PROVIDER)
+    provider = get_provider(PROVIDER, PROVIDER_ENDPOINT)
     request = ModelRequest(provider=PROVIDER, model=MODEL, system=system, user=user, options=_model_options(),
                            timeout_seconds=_MODEL_CALL_TIMEOUT_SECONDS, remaining_seconds=remaining)
     _emit_event("model_activity", status="started", provider=PROVIDER, model=MODEL)
@@ -1589,7 +1592,7 @@ def agent_decide(state: AgentRunState) -> dict[str, Any]:
     previous = agent["observations"][-1] if agent["observations"] else {}
     previous_action = previous.get("action") if isinstance(previous, dict) else None
     trace = {
-        "trace_id": trace_id, "run_id": run_id, "step": step, "model": MODEL,
+        "trace_id": trace_id, "run_id": run_id, "step": step, "provider": PROVIDER, "model": MODEL,
         "context": _trace_context(prompt, system), "phase_before": agent.get("phase"),
         "previous_action": {"step": previous.get("step"), "action": previous_action}
         if isinstance(previous_action, dict) else None,
@@ -1935,6 +1938,8 @@ def main() -> None:
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--task", required=True)
     args = parser.parse_args()
+    # Shell, Git and MCP children of the engine must not inherit provider credentials.
+    take_credentials()
     result = run(args.task, args.workspace)
     print("RUN_RESULT:", json.dumps(result, ensure_ascii=False))
     if result["status"] != "completed":
