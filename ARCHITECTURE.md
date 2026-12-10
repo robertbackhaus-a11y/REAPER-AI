@@ -357,7 +357,7 @@ The Windows path is covered by the Windows regression suite and an actual Job Ob
 ## 12. Operational boundaries
 
 - Windows 11 and Linux are practically confirmed targets; macOS is accepted on the shared POSIX implementation without practical testing.
-- Single local user and local Ollama models; no cloud LLM dependency.
+- Single local user and local Ollama models; no cloud LLM dependency. v1.2.0 plans OpenAI and Anthropic as additional providers ([ROADMAP.md](ROADMAP.md), section 7): Ollama stays the default provider, cloud providers are used only when deliberately selected, there is no automatic provider fallback or model change within a run, and credentials stay out of prompts, logs, traces, checkpoints, the SQLite database, API responses, and Git. Until v1.2.0 is released, this boundary describes the implemented state.
 - Project repositories can be outside the application directory.
 - Clearly distinguish **application installation**, **application data**, and **user project workspace**.
 - Installation and dependency versions should be reproducible; avoid copying LangGraph source into REAPER-AI.
@@ -375,7 +375,7 @@ Potential future capabilities are evaluated only after the core can complete rep
 
 The following items are intentionally **not settled** by this document:
 
-1. **Inference adapter:** direct Ollama client or LangChain-compatible adapter, based on reliable tool-call behavior with the selected models.
+1. **Inference adapter:** direct Ollama client or LangChain-compatible adapter, based on reliable tool-call behavior with the selected models. As of v1.1.0 the engine calls Ollama directly. v1.2.0 L01 decides this for multiple providers: a provider-neutral call path on the existing `httpx`, without an additional framework; provider and model are configured per project and stored per run.
 2. **Execution isolation:** CLI engine runs under a managed Windows Job Object or a dedicated POSIX engine process group. The Windows timeout path and the POSIX cleanup branch have focused coverage; P02 is accepted with Windows and Linux practically confirmed and macOS accepted on the shared POSIX implementation without practical testing.
 3. **File editing implementation:** patch-based edit tool and precondition strategy to prevent accidental overwrites.
 4. **Verification policy:** task-specific minimum checks and success criteria, without a heavyweight universal test pipeline.

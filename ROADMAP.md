@@ -1,8 +1,8 @@
 # REAPER-AI — Development Roadmap
 
-**Baseline:** v1.1.0 · 2 December 2026 · Development direction after v1.1.0
+**Baseline:** v1.1.0 (`a7c5543`) · 2 December 2026 · Roadmap v1.2.0–v1.4.0 and its binding decisions adopted on 10 December 2026
 
-REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollama, SQLite, the existing tool dispatcher, and a vanilla HTML/CSS/JavaScript web interface. This roadmap distinguishes released, evidence-backed capability from planned work. Release targets are planning states, not delivery commitments.
+REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollama, SQLite, the existing tool dispatcher, and a vanilla HTML/CSS/JavaScript web interface. This roadmap distinguishes released, evidence-backed capability from planned work. Release targets are planning states, not delivery commitments. From v1.2.0 on, the roadmap adds further model providers beside Ollama; until such a release, the stack named here is the implemented state.
 
 ## 1. Release overview
 
@@ -15,6 +15,11 @@ REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollam
 | v0.11.0 | Cross-platform and workflow UI | Released |
 | v1.0.0 | Stable autonomous coding release | Released |
 | v1.1.0 | Task workflow, project knowledge, and Git actions | Released (current release) |
+| v1.2.0 | Multi-Provider Integration | Planned (section 7) |
+| v1.3.0 | Context & Memory Quality | Planned (section 8) |
+| v1.4.0 | Autonomous Reliability | Planned (section 9) |
+
+Earlier releases are tagged in Git from v0.1.0 on; section 11 summarizes the milestones, releases v0.4.0–v0.9.0, and acceptances before the v0.9.1 consolidation.
 
 ## 2. Released state (v1.0.0)
 
@@ -40,6 +45,8 @@ The following work is implemented and released. Completion means that the descri
 - P02 is accepted: Windows and Linux (Debian 13 under WSL2) are practically confirmed. macOS is accepted on the shared POSIX implementation but has not been practically tested.
 - A hard crash of the API process during a running run has not been practically tested; P02 demonstrated recovery after cancellation and an API restart.
 - v1.0.0 configures the Ollama endpoint through `REAPER_OLLAMA_URL`, keeps terminal SSE replay and live streaming on one authoritative sequence/status path, and uses Linux-compatible unit-test paths.
+
+The status of these limitations after v1.1.0 and their assignment to v1.2.0–v1.4.0 or to optional extensions are recorded in section 10.
 
 **D01** remains a diagnostic benchmark and model-comparison exercise, not the primary product target. Its accepted Qwen 3.8 run demonstrated a viable read-only workflow, while the externally reviewed report also showed that a completed technical analysis can contain factual errors.
 
@@ -137,7 +144,7 @@ After each case, no supervisor, engine, or engine-launched shell process remaine
 - Optimize context and token efficiency only where measured runs show a benefit.
 - Consider CLI/IDE integrations and skills only when a concrete workflow need is demonstrated.
 
-**SSE replay: confirmed and corrected in v1.0.0 (section 5).** Three causes were reproduced with focused API tests. (1) Every supervisor process persisted its events starting at sequence 1 with `INSERT OR REPLACE`, so a resumed run overwrote the first events of the earlier process; after an API restart the replay showed the recovery events first, then stale events of the cancelled process after the recovery's `run_completed`. (2) The live stream ended with the engine's `run_completed` even when the authoritative API status differed (for example `cancelled` when cancellation raced the engine's own completion). (3) A run without an engine terminal event (timeout, cancellation, interruption) received a synthetic terminal event only in the live stream, never in the persisted replay. Now each process appends its events after the stored ones, the API records its own `run_completed` (source `api`) whenever the engine reported none or a different status, a finished run is always replayed from the database, and a running (resumed) run streams the events of its earlier processes before its live log. Live stream and replay therefore use the same sequence numbers and end with the same authoritative status. The browser's run status is reset to running on `run_started`/`recovery_started`, so a recovered run no longer keeps the earlier terminal state. The other P03 items remain open.
+**SSE replay: confirmed and corrected in v1.0.0 (section 5).** Three causes were reproduced with focused API tests. (1) Every supervisor process persisted its events starting at sequence 1 with `INSERT OR REPLACE`, so a resumed run overwrote the first events of the earlier process; after an API restart the replay showed the recovery events first, then stale events of the cancelled process after the recovery's `run_completed`. (2) The live stream ended with the engine's `run_completed` even when the authoritative API status differed (for example `cancelled` when cancellation raced the engine's own completion). (3) A run without an engine terminal event (timeout, cancellation, interruption) received a synthetic terminal event only in the live stream, never in the persisted replay. Now each process appends its events after the stored ones, the API records its own `run_completed` (source `api`) whenever the engine reported none or a different status, a finished run is always replayed from the database, and a running (resumed) run streams the events of its earlier processes before its live log. Live stream and replay therefore use the same sequence numbers and end with the same authoritative status. The browser's run status is reset to running on `run_started`/`recovery_started`, so a recovered run no longer keeps the earlier terminal state. The other P03 items remain open; their assignment after v1.1.0 is recorded in section 10.
 
 ### P04 — Visual diff and code review
 
@@ -211,7 +218,7 @@ GUI fix from P06: the right panel now always shows the selected chat — its liv
 - Distinguish both kinds in the navigation, fix the type when a project is created, keep uniform chat tabs including hide and permanent delete, and offer editor and diff only where the context supports them.
 - Reuse the existing SQLite store and API; no second project management, database, service layer, roles, or tool restrictions; no rebuild of the coding engine.
 
-**Implemented (released in v0.11.0); not formally accepted.** Projects carry a fixed `kind` (`coding` or `chat`, additive column defaulting to `coding`, so every existing project stays a coding project and no data is converted). General chat projects have no workspace; they, and legacy chats without a workspace, run through the unchanged engine with the scratch directory `chat-workspace` in the application data directory. The sidebar groups *Allgemeine Chats* (Legacy-Chats plus chat projects) and *Coding-Projekte*; the Legacy-Chats view now lists only conversations without a project (`GET /conversations?legacy=true`). Editor, Diff, file tree, and repository index are offered only in coding projects, and their endpoints reject chat projects. Checked on a copy of the real database (one coding project, nine project chats, integrity OK before and after): the existing project appears as a coding project with its chats, files, editor, and diff; a new chat project was created without a workspace and a real general-chat run was started from the browser. All 34 unit tests pass (five new). Open: a project's type cannot be changed later, conversations cannot be moved between projects, and general chats share one scratch working directory.
+**Implemented (released in v0.11.0); not formally accepted.** Projects carry a fixed `kind` (`coding` or `chat`, additive column defaulting to `coding`, so every existing project stays a coding project and no data is converted). General chat projects have no workspace; they, and legacy chats without a workspace, run through the unchanged engine with the scratch directory `chat-workspace` in the application data directory. The sidebar groups *Allgemeine Chats* (Legacy-Chats plus chat projects) and *Coding-Projekte*; the Legacy-Chats view now lists only conversations without a project (`GET /conversations?legacy=true`). Editor, Diff, file tree, and repository index are offered only in coding projects, and their endpoints reject chat projects. Checked on a copy of the real database (one coding project, nine project chats, integrity OK before and after): the existing project appears as a coding project with its chats, files, editor, and diff; a new chat project was created without a workspace and a real general-chat run was started from the browser. All 34 unit tests pass (five new). Open: a project's type cannot be changed later, conversations cannot be moved between projects, and general chats share one scratch working directory. Formal acceptance is still open as of v1.1.0; see section 10.
 
 Two interface fixes ship with this package: after a run completes, is cancelled, or times out, *Senden*/*Run starten* is enabled again and *Abbrechen* disabled; and a still-pending project-list refresh no longer overwrites an open *Neues Projekt* form or its MCP selection. Both were checked in the browser against a copy of the database with a simulated timed-out run and a delayed project list.
 
@@ -227,6 +234,8 @@ v1.0.0 is released only on demonstrated reliability, not on feature count.
 - **Consistent version metadata:** `reaper_ai.__version__`, `pyproject.toml`, and the FastAPI app version all report 1.0.0.
 
 The autonomous coding logic was not changed. Practical macOS acceptance and a platform-neutral description of the `shell` tool in the engine's decision prompt remain post-release work.
+
+*Status after v1.1.0:* the platform-specific `shell` description was implemented after v1.0.0 and released in v1.1.0 (section 6); practical macOS acceptance remains open (section 10).
 
 ### Acceptance targets
 
@@ -279,21 +288,203 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 
 **Released in v1.1.0.** *MCP-Server für dieses Projekt* keeps its per-project checkboxes and adds a gear (⚙) per server that opens the existing global MCP editor for that server; `mcp.json` stays the only source of server definitions, and saving keeps the project's current selection (following a rename). Investigation of a SearXNG server shown as *Verbindung fehlgeschlagen* with only `unhandled errors in a TaskGroup (1 sub-exception)`: the inner exception was `MCPError: Connection closed`, because the server process exited at once. Its `mcp.json` entry stored `"args": ["-m reaper_ai.searxng_mcp"]` as one argument, so Python looked for the module `' reaper_ai.searxng_mcp'` and failed with `ModuleNotFoundError`. The connection test, run discovery, and MCP tool calls now unwrap exception groups to their inner errors and append the tail of a stdio server's stderr; the SearXNG adapter was not changed. After the entry was corrected to two argument lines through the gear, the test connected and listed `web_search` (`mcp:searxng:web_search`). The existing 45 unit tests pass; no new tests were added.
 
-## 7. Binding development principles
+### Platform-specific shell guidance in the decision prompt
 
-REAPER remains a lean local single-user coding agent.
+**Released in v1.1.0 (`a17d4ff`).** The decision prompt no longer assumes PowerShell: `engine._shell_environment()` describes the shell that the dispatcher actually invokes, Windows PowerShell (`powershell -Command`) on Windows and POSIX `/bin/sh -c` elsewhere, together with the matching syntax hint. This closes the post-release item from section 5. Evidence for this roadmap update: source inspection of `engine.py` and `system_tools.py` only; no dedicated practical run of this change is recorded.
 
-- No enterprise architecture.
+## 7. v1.2.0 — Multi-Provider Integration (planned)
+
+**Goal:** Run Sentinel with local and cloud model providers through one provider-neutral model communication path, without changing the agent architecture.
+
+**Starting point (v1.1.0 source):** model decisions are requested directly from Ollama `/api/chat` in `engine.py` (`OLLAMA_URL`, `_ollama_options()`), the API's model list queries the same Ollama server (`REAPER_OLLAMA_URL`), and input/output tokens are taken from Ollama's `prompt_eval_count`/`eval_count`. Projects already store a model and decision options, and runs store their model options (`model_options_json`). The API starts the supervisor, and `run_shell_command()` starts shell commands, each with a copy of the full process environment; stdio MCP servers receive the `env` configured in `mcp.json`. `httpx` is already a runtime dependency.
+
+### Binding decisions (10 December 2026)
+
+**Provider architecture**
+
+- Ollama remains the default provider for existing installations; existing projects and runs keep working unchanged (backward compatibility).
+- Cloud providers are used only when deliberately selected. There is no automatic provider fallback and no automatic provider or model change within a run.
+- Provider and model are configured per project. Every run stores its actual provider and model configuration, and recovery uses that original configuration.
+- Sentinel remains the only agent control; provider-side agent or tool orchestration that would compete with it is not used.
+- Provider calls preferably reuse the existing `httpx`; no unnecessary additional dependencies.
+- Provider adapters and necessary provider-dependent parameters are not model-specific special mechanisms in the sense of section 12.
+
+**Credentials (L06)**
+
+- API-key providers first use the official environment variables `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`.
+- If persistent credential storage becomes necessary, in particular for OAuth, suitable operating-system mechanisms are used. No custom encryption and no credentials in the existing SQLite database.
+- Credentials must not reach prompts, logs, events, decision traces, checkpoints, API responses, run summaries, or Git.
+- Unintended inheritance of credentials by child processes is prevented within L06; supervisor, engine, shell processes, and stdio MCP servers are considered. No early implementation before L06 and no additional sandbox or permission architecture.
+
+**Subscription integrations (L09, L10)**
+
+- L09 and L10 remain separate work packages, and their evaluation is mandatory. Implementation uses only officially supported interfaces that are permitted for REAPER-AI.
+- A subscription integration that is not possible because of officially documented restrictions does not block the v1.2.0 release, provided the regular provider connections have been accepted in L13.
+
+**Optional endpoints (L15)**
+
+- L15 is optional and does not block the v1.2.0 release.
+
+**Costs and budget (L14)**
+
+- Model prices are kept in local configuration. Each price entry is traceable and contains at least model, billing type, currency, input and output prices, cache prices where applicable, and source and date.
+- No external price database and no automatic price lookup per run.
+- The cost budget is optional. When it is enabled, the remaining budget is checked before every further paid model call, using the available usage data and a traceable estimate of the next call.
+- If the remaining budget is insufficient, or the cost cannot be estimated sufficiently while the budget is enabled, REAPER makes no further paid model call, keeps the existing checkpoint, shows the concrete reason, and allows resumption after the budget has been adjusted. There is no automatic provider change.
+- The budget is documented as an estimated cost limit, not as a guaranteed provider-side billing limit.
+
+**Reference models**
+
+- Qwen 3.8 Q5 remains the local reference model.
+- OpenAI and Anthropic become additional reference providers for comparative acceptance (L13, R01).
+- No binding cloud reference model is set yet; that decision follows from the models actually available and the observed acceptance results.
+
+### Work packages
+
+| ID | Work package | Boundaries and known facts |
+| --- | --- | --- |
+| L01 | Provider-neutral model communication | One small internal call path used by the existing engine; no new framework, agent, or orchestration layer. Precedes all other v1.2.0 packages. |
+| L02 | Migration of the existing Ollama integration | Ollama becomes the first provider behind L01. Existing behavior, `REAPER_OLLAMA_URL`, and the decision options stay unchanged. |
+| L03 | OpenAI Responses API | Provider behind L01. |
+| L04 | Anthropic Messages API | Provider behind L01. |
+| L05 | Provider and model selection in the GUI | Per project, extending the existing project model settings. Selection is deliberate and manual; automatic multi-model routing remains deferred (section 11). |
+| L06 | Secure local credential management | Environment variables first; prevents credential inheritance by supervisor, engine, shell processes, and stdio MCP servers. See binding decisions. |
+| L07 | Provider-specific model parameters | Extends the existing per-project decision options to per-provider parameters; the agent logic stays provider-neutral. |
+| L08 | Unified token and usage statistics | One usage format for all providers. Candidate: cross-process totals for recovered runs (known limitation, section 2). |
+| L09 | Official Sign in with ChatGPT | Only through an officially supported interface permitted for REAPER-AI. Availability and terms for a local third-party application are **not verified**; check at the start of the package. Evaluation mandatory; not release-blocking. |
+| L10 | Evaluation of a permissible Claude subscription integration | Implementation only on an officially supported interface permitted for REAPER-AI. A possible result is that no permissible integration exists; API-key access through L04 is unaffected. Outcome **unknown**. Evaluation mandatory; not release-blocking. |
+| L11 | Provider-specific error handling | Authentication, quota and rate limits, context overflow, and network errors become explicit failures, like the existing Ollama failure handling. |
+| L12 | Provider persistence and checkpoint recovery | Runs record their actual provider and model configuration; recovery uses it or fails explicitly (for example when a credential is missing). |
+| L13 | Functional provider acceptance | Practical runs for Ollama, OpenAI, and Anthropic on documented fixtures with independent functional checks, following the C01–C05 discipline. MODELCHOICE.md is updated with observed results only. Acceptance package and release condition of v1.2.0. |
+| L14 | Cost overview and configurable cost budget | Local price configuration and optional estimated budget; see binding decisions. |
+| L15 | OpenAI-compatible local endpoints | Optional; not release-blocking. After L01–L13. |
+
+## 8. v1.3.0 — Context & Memory Quality (planned)
+
+**Goal:** Give each model decision the relevant knowledge within a consistent context budget, across tasks and chats.
+
+**Starting point (v1.1.0):** Sentinel receives the six most recent project-knowledge entries per scope (section 6); the checkpointed working memory keeps fixed recency windows (for example the last 10 tool facts and 8 open questions in `_work_memory_snapshot()`); Ollama runs with `num_ctx` 16,384; each task runs in its own conversation. Embeddings or a vector database are introduced only with a measured need (ARCHITECTURE.md, section 14).
+
+| ID | Work package |
+| --- | --- |
+| M01 | Relevance-based project knowledge |
+| M02 | Consistent context budget |
+| M03 | Knowledge handover between tasks |
+| M04 | Long-term memory for general chats |
+| M05 | Relevance-based selection of the working memory |
+| M06 | Integrated practical acceptance (acceptance package of v1.3.0). Includes the formal acceptance of P08, based on existing evidence; no separate test campaign and no repetition of already demonstrated functions without a concrete reason. |
+
+## 9. v1.4.0 — Autonomous Reliability (planned)
+
+**Goal:** Make long autonomous work reliable across providers. IDs are assigned for reference.
+
+| ID | Work package | Known facts |
+| --- | --- | --- |
+| R01 | Cross-provider evaluation | Builds on L13 with identical fixtures and independent checks (MODELCHOICE.md discipline). |
+| R02 | Long-running autonomous tasks | A run is currently bounded by the engine's 600 s limit (`MAX_WALL_SECONDS`). |
+| R03 | Recovery after a hard API process crash | On API start, runs still marked `running`/`cancelling` are set to `interrupted` (`Store.interrupt_active_runs()`). Not practically tested: whether supervisor and engine survive a hard crash on Windows or POSIX, and whether a later resume can then run alongside a surviving engine. |
+| R04 | Technical analysis quality | D01 factual result quality was grade 4; factual interpretation remains model-dependent (section 2). |
+| R05 | Avoiding unproductive agent loops | Known limitation in untested model/task combinations (section 2); no artificial tool-call limits (section 12). |
+| R06 | Context and token efficiency | Takes over the open P03 item; optimize only where measured runs show a benefit. |
+| R07 | Integrated overall acceptance | Consolidates the evidence from R01–R06 and assesses the autonomous work quality actually achieved. No additional comprehensive benchmark campaign if the existing evidence is sufficient. Acceptance package of v1.4.0. |
+
+## 10. Residual items after v1.1.0
+
+Checked on 10 December 2026 against the v1.1.0 source (`a7c5543`) and the recorded evidence. "Open" means that no observable evidence of completion exists.
+
+| Item | Check result | Assignment |
+| --- | --- | --- |
+| Platform-neutral `shell` description in the decision prompt | Implemented in v1.1.0 (section 6) | Closed |
+| Practical macOS acceptance | Open; no macOS runtime available so far | Optional; when a macOS runtime is available. Until then P02 applies with its limitations. |
+| Linux only tested under WSL2 (Debian 13) | Open | Optional |
+| Formal acceptance of P08 | Open; implemented and checked in v0.11.0, never formally accepted | M06 |
+| Hard crash of the API process during a running run | Open; startup marking exists, not practically tested | R03 |
+| P03: context and token efficiency | Open | R06 |
+| P03: CLI/IDE integrations and skills | Open; no concrete workflow need demonstrated | Optional |
+| Diff tab: no pull, fetch, or merge; push without upstream only with exactly one remote | Confirmed in source (`tools.git_push()`; no pull/fetch/merge endpoint) | Optional |
+| Usage totals of a recovered run cover only the resumed process | Open | Candidate in L08 |
+| Repeated tool calls and verification loops in untested combinations | Open | R05 |
+| Model-dependent factual interpretation | Open | R04 |
+| Project knowledge limited to the six most recent entries | Open | M01 |
+| Task change attribution for shell and MCP changes | Open | Optional |
+| P08: project type cannot be changed, conversations cannot be moved, shared `chat-workspace` | Open | Optional |
+| Task planning: `task_updates` verified only with a crafted result | Open | Optional |
+
+## 11. History before v0.9.1
+
+The v0.9.1 roadmap consolidation shortened the earlier record. The following sections retain its milestones, acceptances, and evidence; the complete wording is available in Git (`git show c6bff4c:ROADMAP.md`, state of v0.9.0).
+
+### Milestones M0–M6
+
+| Milestone | Completed scope |
+| --- | --- |
+| M0 — Foundation | Python package, local workspace conventions, development baseline |
+| M1 — Engine | LangGraph-based execution and Ollama-backed structured decisions |
+| M2 — Reliability | File/Git/process adapters, explicit errors, bounded execution, source and write conflict evidence |
+| M3 — FastAPI | Local API, run control, SSE events, supervisor integration, persisted run access |
+| M4 — Web UI | Functional browser UI with projects, conversations, run status, events, recovery, and diagnostics |
+| M5 — Persistence | SQLite conversations, messages, runs, events, stage results, checkpoints/recovery, and scoped durable memory |
+| M6 — Autonomous Agent | Iterative `Prepare → Decide → Execute → Observe → Finalize` graph, dispatcher, decision traces, evidence-based completion, and recovery |
+
+Variante B (multi-project) steps 1–5 were completed: project core, repository index, hybrid run working memory, Sentinel integration, and multi-project UI. v0.6.0 completed the GUI modernization G01–G06. Historic BUG-003 through BUG-019 work is consolidated in these capabilities; detailed incident logs remain in Git history and persisted run records.
+
+### Release history v0.4.0–v0.9.0
+
+| Release | Notes |
+| --- | --- |
+| v0.4.0 | Historical pre-release: earlier M5/M6 and Variante-B baseline |
+| v0.5.0 | P0/P1, `think: false`, repository-index endpoint, copyright notices, and checkpoint-recovered autonomous coding acceptance (D02: published autonomous-coding baseline) |
+| v0.6.0 | GUI modernization: project tabs, settings entry point, compact chat/result presentation, activity dashboard, bounded diagnostic scrolling |
+| v0.7.0 | Accepted D01 read-only completion, source-fact/context and verification-closure corrections, permanent chat/project-history deletion, full-width chat output |
+| v0.8.0 | Native optional MCP client integration (stdio and Streamable HTTP) through the existing dispatcher |
+| v0.9.0 | Expandable project file tree and browser editor with hash-guarded text saves |
+
+### Early acceptance evidence
+
+- **Autonomous coding (v0.5.0):** run `f852b6ce174e` resumed a valid checkpoint, changed `persistence.py` and `api.py` with hash-protected `apply_patch`, corrected its own failed verification script, and verified `GET /projects/{project_id}/index/top-python-files` through FastAPI `TestClient` against real index data.
+- **MCP (v0.8.0):** a real stdio server and a real Streamable-HTTP server advertised and executed `join_words`; autonomous run `c17192807e47` (`qwen3.8-q5:latest`) called `mcp:local-test:join_words` and completed with exit code 0 without writes; regression run `d95118cd1436` completed without an MCP configuration.
+- **D01 (accepted 2026-10-20):** overall grade 3 (technical execution 2, factual result quality 4). Run `d01-1792496155` completed in 128.9 seconds with 18 model calls, 17 tool calls, and no file changes. Further D01 criteria: existing changes protected in run `33ea6c56dd7a`; API cancellation of `218b6ffa761b` reached `cancelled` with a terminal event and was rendered in the browser.
+
+### REAPER-AI — development, test, and acceptance history
+
+This history records evidence that remains available in project documents, source, Git history, focused tests, or persisted run data. Historic runs whose logs are no longer retained are identified by their recorded symptoms rather than reconstructed as new evidence.
+
+- Earlier D01 runs showed repeated reads of `engine.py:220–450` and later `engine.py:320–549`. The retained diagnosis attributed this to successful range fragments that produced no source fact when they could not be parsed independently, and to prompt selection that could demote a current truncated range.
+- The corrective path retains every successful read as a hash- and range-bound observed source fact, even for a fragment inside a declaration; independently parseable excerpts add declarations, signatures, and imports. An identical later read is recorded as no new confirmed knowledge. This state is checkpointed.
+- Range selection now scores individual excerpts and does not treat a truncated, targeted range as a weak full-file capture. Persisted source coverage and `visible_source_coverage` remain separate, so the decision trace shows only what was actually sent to the model.
+- A final decision may explicitly reconcile a satisfied read-only proof with `open_verifications: []`; it does not implicitly remove unrelated verification requirements. This fixed the former stale-proof closure path while preserving failed-check evidence.
+- The fresh D01 integration run `d01-1792496155` demonstrated progressive source navigation, autonomous recovery from invalid requested line ranges, a regular terminal state, and no writes. Its report was reviewed as sufficient rather than perfect; it retained one false timeout claim and minor API/replay observations.
+- Focused dispatcher, persistence, checkpoint/recovery, project-isolation, UTF-8, supervisor timeout/cancellation, source-coverage, and agent-decision tests were run during the corresponding changes. Python syntax and `git diff --check` were also used as targeted technical checks. No claim is made for historical raw logs that have since been removed with application history.
+
+### Deliberately deferred functionality (state of v0.9.0)
+
+- Multi-agent delegation
+- Automatic multi-model routing
+- Embeddings, vector databases, or RAG without a measured need
+- Cloud services — superseded for model providers by the v1.2.0 decision (section 7)
+- Automated releases or deployments
+- Enterprise roles, tenants, and permission systems
+
+## 12. Binding development principles
+
+REAPER remains a lean local single-user coding agent. These principles apply to every work package, including v1.2.0–v1.4.0.
+
+- No overengineering and no enterprise architecture.
+- No speculative implementations; implement only what the current work package requires.
 - No role, tenant, or approval systems.
-- No additional agents or orchestration layers without a concrete need.
-- No redundant databases or services.
+- No additional agents or orchestration layers.
+- No redundant databases or services, and no unnecessary dependencies or frameworks.
 - No custom shell, file-type, or workspace whitelists.
-- No artificial tool-call or repair limits.
-- No model-specific special mechanisms.
-- Qwen 3.8 Q5 remains the reference model.
+- No artificial tool-call or repair limits. The optional, user-configured cost budget (L14) is an estimated cost limit, not such a limit.
+- No model-specific special mechanisms in the agent logic. Provider adapters and necessary provider-dependent parameters are not such mechanisms.
+- Qwen 3.8 Q5 remains the local reference model; OpenAI and Anthropic are additional reference providers for comparative acceptance (section 7).
 - Reuse existing architecture and components.
-- Retain HTML, CSS, and vanilla JavaScript for the frontend.
-- No unnecessary frontend frameworks.
+- No changes outside the current work package.
+- Do not remove existing functions without an explicit request.
+- Retain HTML, CSS, and vanilla JavaScript for the frontend; no unnecessary frontend frameworks.
 - Prefer small, reviewable changes.
-- Keep tests proportional to the actual change.
+- Keep tests proportional to the actual change; no test marathons.
+- No automatic commits, pushes, tags, or releases.
+- No acceptance without observable evidence.
+- Mark unknown or unverifiable facts explicitly.
 - Update documentation when relevant behavior changes.
