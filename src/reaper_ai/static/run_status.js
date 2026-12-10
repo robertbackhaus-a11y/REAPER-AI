@@ -92,7 +92,10 @@
   function modelText(run, stats) {
     const provider = run?.provider || stats?.provider || ''; const model = run?.model || stats?.model || '';
     if (!provider && !model) return 'nicht erfasst';
-    return [providerNames[provider] || provider || 'Provider unbekannt', model || 'Modell unbekannt'].join(' · ');
+    const parts = [providerNames[provider] || provider || 'Provider unbekannt', model || 'Modell unbekannt'];
+    // L09: OpenAI runs name their billing; ChatGPT plan usage is never shown as API cost.
+    if (provider === 'openai' && run) parts.push(run.provider_auth === 'chatgpt' ? 'ChatGPT-Abonnement' : 'API-Abrechnung');
+    return parts.join(' · ');
   }
   function tokens(value) { return Number(value).toLocaleString('de-DE'); }
   function tokenText(usage, { live = false } = {}) {

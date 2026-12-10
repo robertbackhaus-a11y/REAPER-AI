@@ -262,6 +262,15 @@ class Store:
         Store._add_column(connection, "projects", "provider_options_json", "TEXT NOT NULL DEFAULT '{}'")
         # Default run time budget of the project (L05); each run still records its own timeout.
         Store._add_column(connection, "projects", "run_timeout_seconds", "INTEGER NOT NULL DEFAULT 660")
+        # OpenAI authentication method (L09): api_key or chatgpt. NULL means API key, so historical
+        # OpenAI projects and runs keep API-key authentication; other providers have no choice.
+        Store._add_column(connection, "projects", "provider_auth", "TEXT")
+        Store._add_column(connection, "runs", "provider_auth", "TEXT")
+        # ChatGPT account (ID-token subject) a plan-funded run is bound to; recovery requires it.
+        Store._add_column(connection, "runs", "provider_account", "TEXT")
+        # Non-secret provider registration (L09: Sign in with ChatGPT host ID, issued client ID,
+        # account and granted scopes). Tokens are never stored here.
+        Store._add_column(connection, "provider_settings", "settings_json", "TEXT")
         connection.execute("CREATE INDEX IF NOT EXISTS conversations_project_updated ON conversations(project_id, updated_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS runs_project_started ON runs(project_id, started_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS durable_memory_project_created ON durable_memory(project_id, created_at DESC)")
@@ -341,6 +350,8 @@ class Store:
         options = cls._decoded(project.pop("provider_options_json", None))
         project["provider_options"] = options if isinstance(options, dict) and "unavailable" not in options else {}
         project["kind"] = project.get("kind") if project.get("kind") in PROJECT_KINDS else "coding"
+        # OpenAI projects without a method use an API key (L09); other providers have no choice.
+        project["provider_auth"] = (project.get("provider_auth") or "api_key") if project.get("provider") == "openai" else None
         if project["kind"] == "chat":
             # The column is NOT NULL; a general chat project stores "" and exposes None.
             project["workspace"] = None
@@ -354,7 +365,8 @@ class Store:
                        num_ctx: int = _DEFAULT_MODEL_OPTIONS["num_ctx"],
                        mcp_servers: list[str] | None = None, kind: str = "coding",
                        provider: str = "ollama", provider_endpoint: str | None = None,
-                       provider_options: dict | None = None, run_timeout_seconds: int = 660) -> dict:
+                       provider_options: dict | None = None, run_timeout_seconds: int = 660,
+                       provider_auth: str | None = None) -> dict:
         if kind not in PROJECT_KINDS:
             raise StorageError(f"Unsupported project kind: {kind}")
         if kind == "coding" and not workspace:
@@ -365,13 +377,14 @@ class Store:
                    "model": model, "temperature": temperature, "top_p": top_p, "top_k": top_k,
                    "num_ctx": num_ctx, "mcp_servers_json": self._json(list(mcp_servers or [])),
                    "provider": provider, "provider_endpoint": provider_endpoint or None,
+                   "provider_auth": provider_auth or None,
                    "provider_options_json": self._json(dict(provider_options or {})),
                    "run_timeout_seconds": run_timeout_seconds, "created_at": now, "updated_at": now}
         try:
             with self._connect() as connection:
                 connection.execute(
-                    "INSERT INTO projects(project_id, name, workspace, kind, description, system_prompt, model, temperature, top_p, top_k, num_ctx, mcp_servers_json, provider, provider_endpoint, provider_options_json, run_timeout_seconds, created_at, updated_at) "
-                    "VALUES(:project_id, :name, :workspace, :kind, :description, :system_prompt, :model, :temperature, :top_p, :top_k, :num_ctx, :mcp_servers_json, :provider, :provider_endpoint, :provider_options_json, :run_timeout_seconds, :created_at, :updated_at)",
+                    "INSERT INTO projects(project_id, name, workspace, kind, description, system_prompt, model, temperature, top_p, top_k, num_ctx, mcp_servers_json, provider, provider_endpoint, provider_auth, provider_options_json, run_timeout_seconds, created_at, updated_at) "
+                    "VALUES(:project_id, :name, :workspace, :kind, :description, :system_prompt, :model, :temperature, :top_p, :top_k, :num_ctx, :mcp_servers_json, :provider, :provider_endpoint, :provider_auth, :provider_options_json, :run_timeout_seconds, :created_at, :updated_at)",
                     project,
                 )
         except sqlite3.Error as exc:
@@ -379,6 +392,7 @@ class Store:
         project.pop("mcp_servers_json")
         project["mcp_servers"] = list(mcp_servers or [])
         project["provider_options"] = self._decoded(project.pop("provider_options_json"))
+        project["provider_auth"] = (provider_auth or "api_key") if provider == "openai" else None
         if kind == "chat":
             project["workspace"] = None
         return project
@@ -411,6 +425,9 @@ class Store:
         if changes.get("provider_endpoint") is not None:
             # An empty endpoint returns to the provider default.
             fields["provider_endpoint"] = changes["provider_endpoint"] or None
+        if changes.get("provider_auth") is not None:
+            # "" clears it (no choice for the provider, or API key).
+            fields["provider_auth"] = changes["provider_auth"] or None
         if changes.get("mcp_servers") is not None:
             fields["mcp_servers_json"] = self._json(list(changes["mcp_servers"]))
         if changes.get("provider_options") is not None:
@@ -449,7 +466,32 @@ class Store:
                         "ON CONFLICT(provider) DO UPDATE SET endpoint = excluded.endpoint, updated_at = excluded.updated_at",
                         (provider, endpoint, utc_now()))
                 else:
-                    connection.execute("DELETE FROM provider_settings WHERE provider = ?", (provider,))
+                    connection.execute("UPDATE provider_settings SET endpoint = NULL, updated_at = ? WHERE provider = ?",
+                                       (utc_now(), provider))
+                    connection.execute("DELETE FROM provider_settings WHERE provider = ? AND endpoint IS NULL "
+                                       "AND settings_json IS NULL", (provider,))
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not save provider settings: {exc}") from exc
+
+    def provider_registration(self, provider: str) -> dict:
+        """Non-secret registration data of a provider (L09), or {}."""
+        try:
+            with self._connect() as connection:
+                row = connection.execute("SELECT settings_json FROM provider_settings WHERE provider = ?",
+                                         (provider,)).fetchone()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not load provider settings: {exc}") from exc
+        value = self._decoded(row["settings_json"]) if row is not None and row["settings_json"] else {}
+        return value if isinstance(value, dict) else {}
+
+    def set_provider_registration(self, provider: str, registration: dict) -> None:
+        """Replace the non-secret registration data of a provider; never pass tokens here."""
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    "INSERT INTO provider_settings(provider, endpoint, updated_at, settings_json) VALUES(?, NULL, ?, ?) "
+                    "ON CONFLICT(provider) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at",
+                    (provider, utc_now(), self._json(dict(registration))))
         except sqlite3.Error as exc:
             raise StorageError(f"Could not save provider settings: {exc}") from exc
 
@@ -1052,6 +1094,7 @@ class Store:
             "project_id": entry.get("project_id"), "workspace": entry["workspace"], "model": entry["model"], "task": entry["task"],
             "model_options_json": self._json(entry.get("model_options")) if entry.get("model_options") is not None else None,
             "provider": entry.get("provider") or "ollama", "provider_endpoint": entry.get("provider_endpoint"),
+            "provider_auth": entry.get("provider_auth"), "provider_account": entry.get("provider_account"),
             "project_system_prompt": entry.get("project_system_prompt"),
             "timeout_seconds": entry.get("timeout", 660), "status": entry["status"],
             "started_at": entry["started_at"], "finished_at": entry.get("finished_at"),
@@ -1060,9 +1103,9 @@ class Store:
         try:
             with self._connect() as connection:
                 connection.execute(
-                    "INSERT INTO runs(run_id, conversation_id, project_id, workspace, model, model_options_json, provider, provider_endpoint, project_system_prompt, task, timeout_seconds, status, "
+                    "INSERT INTO runs(run_id, conversation_id, project_id, workspace, model, model_options_json, provider, provider_endpoint, provider_auth, provider_account, project_system_prompt, task, timeout_seconds, status, "
                     "started_at, finished_at, exit_code, result_json) VALUES(:run_id, :conversation_id, :project_id, :workspace, "
-                    ":model, :model_options_json, :provider, :provider_endpoint, :project_system_prompt, :task, :timeout_seconds, :status, :started_at, :finished_at, :exit_code, :result_json)",
+                    ":model, :model_options_json, :provider, :provider_endpoint, :provider_auth, :provider_account, :project_system_prompt, :task, :timeout_seconds, :status, :started_at, :finished_at, :exit_code, :result_json)",
                     values,
                 )
         except sqlite3.Error as exc:
@@ -1215,6 +1258,11 @@ class Store:
         # Historical runs recorded no provider; they ran on Ollama.
         item["provider"] = item.get("provider") or "ollama"
         item.setdefault("provider_endpoint", None)
+        # Historical OpenAI runs recorded no authentication method; they used an API key.
+        if item["provider"] == "openai":
+            item["provider_auth"] = item.get("provider_auth") or "api_key"
+        else:
+            item["provider_auth"] = None
         return item
 
     def get_run(self, run_id: str) -> dict | None:

@@ -26,6 +26,10 @@ from reaper_ai.providers import (DEFAULT_PROVIDER, USAGE_PART_KEYS, ModelRequest
 # Without it (direct CLI use) the engine keeps the previous default: Ollama.
 PROVIDER = os.environ.get("REAPER_PROVIDER", "").strip() or DEFAULT_PROVIDER
 PROVIDER_ENDPOINT = os.environ.get("REAPER_PROVIDER_ENDPOINT", "").strip() or None
+# OpenAI authentication method of the run (L09): api_key (also when unset) or chatgpt.
+PROVIDER_AUTH = os.environ.get("REAPER_PROVIDER_AUTH", "").strip() or None
+# The ChatGPT account the run is bound to (ID-token subject, not a credential).
+PROVIDER_ACCOUNT = os.environ.get("REAPER_PROVIDER_ACCOUNT", "").strip() or None
 MODEL = os.environ.get("REAPER_MODEL", "qwen3.6:35b")
 MAX_WALL_SECONDS = 600
 _MODEL_CALL_TIMEOUT_SECONDS = 300.0
@@ -218,7 +222,7 @@ def ask_json(system: str, user: str) -> dict[str, Any]:
     if metrics is not None:
         metrics["model_calls"] += 1
         remaining = metrics["deadline"] - time.monotonic()
-    provider = get_provider(PROVIDER, PROVIDER_ENDPOINT)
+    provider = get_provider(PROVIDER, PROVIDER_ENDPOINT, PROVIDER_AUTH, PROVIDER_ACCOUNT)
     request = ModelRequest(provider=PROVIDER, model=MODEL, system=system, user=user, options=_model_options(),
                            timeout_seconds=_MODEL_CALL_TIMEOUT_SECONDS, remaining_seconds=remaining)
     _emit_event("model_activity", status="started", provider=PROVIDER, model=MODEL)
@@ -286,6 +290,8 @@ def _run_usage(metrics: dict[str, Any], started: float) -> dict[str, Any]:
         if metrics.get(key):
             usage[key] = metrics[key]
     usage["elapsed_seconds"] = round(time.monotonic() - started, 1)
+    # How the run's model usage is billed: local, api, or chatgpt_plan (never priced as API usage).
+    usage["billing"] = "local" if PROVIDER == DEFAULT_PROVIDER else "chatgpt_plan" if PROVIDER_AUTH == "chatgpt" else "api"
     return usage
 
 

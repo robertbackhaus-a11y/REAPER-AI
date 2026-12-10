@@ -22,6 +22,7 @@ This prevents unintended inheritance, not access by tools that run with the user
 import json
 import os
 import re
+import time
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,7 +30,7 @@ from typing import Any
 import httpx
 
 from reaper_ai import __version__ as _version
-from reaper_ai import credential_store
+from reaper_ai import chatgpt_auth, credential_store
 
 DEFAULT_PROVIDER = "ollama"
 MAX_REPLY_CHARS = 80_000
@@ -43,6 +44,8 @@ _SECRET_PATTERNS = (
     re.compile(r"(?i)\b(authorization|proxy-authorization|x-api-key|api[-_]?key)(\s*[:=]\s*)(bearer\s+)?[^\s,;'\"]+"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@"),
+    # JSON Web Tokens (L09: ChatGPT access and ID tokens) wherever they appear.
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
 )
 
 
@@ -94,8 +97,15 @@ def credential_status(name: str) -> dict[str, Any]:
             "environment": environment, "store_error": store_error}
 
 
-def credential_environment(provider_id: str) -> dict[str, str]:
-    """The only credential a run's engine process receives: the one its provider needs."""
+def credential_environment(provider_id: str, auth: str | None = None) -> dict[str, str]:
+    """The only credential a run's engine process receives: the one its provider needs.
+
+    Sign in with ChatGPT passes no credential through the environment: the engine reads (and
+    refreshes) its OAuth tokens in the credential store itself, and never receives an API key,
+    so a plan-funded run cannot fall back to API billing.
+    """
+    if provider_id == OpenAIProvider.provider_id and validate_auth(provider_id, auth) == "chatgpt":
+        return {}
     name = _PROVIDERS[provider_id].credential_env if provider_id in _PROVIDERS else None
     if name is None:
         return {}
@@ -120,8 +130,11 @@ def redact(text: str) -> str:
         for value in (stored, _environment_credential(name)):
             if value and len(value) >= 8:
                 text = text.replace(value, _REDACTED)
+    for value in chatgpt_auth.known_secrets():
+        text = text.replace(value, _REDACTED)
     text = _SECRET_PATTERNS[0].sub(lambda m: m.group(1) + m.group(2) + _REDACTED, text)
     text = _SECRET_PATTERNS[1].sub("Bearer " + _REDACTED, text)
+    text = _SECRET_PATTERNS[3].sub(_REDACTED, text)
     return _SECRET_PATTERNS[2].sub(lambda m: m.group(1) + _REDACTED + "@", text)
 
 
@@ -236,6 +249,13 @@ def parse_decision(provider: str, raw: Any) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise ProviderError(provider, "invalid_response", "Model response must be a JSON object")
     return result
+
+
+def _strip_code_fence(text: str) -> str:
+    """Without a JSON format constraint, accept one Markdown code fence around the whole answer."""
+    stripped = text.strip()
+    match = re.fullmatch(r"```[A-Za-z]*\n(.*)\n```", stripped, flags=re.DOTALL)
+    return match.group(1) if match else text
 
 
 def _token_count(value: Any) -> int | None:
@@ -412,12 +432,22 @@ class _CloudProvider:
 
 
 class OpenAIProvider(_CloudProvider):
-    """OpenAI Responses API (``POST /v1/responses``) in JSON mode, without provider-side storage.
+    """OpenAI Responses API (``POST /v1/responses``) without provider-side storage.
 
-    The Sentinel decision contract carries free-form tool arguments, which a strict Structured
-    Outputs schema cannot express (every object needs fixed properties and
-    ``additionalProperties: false``); the provider therefore uses JSON mode
-    (``text.format = json_object``) and the shared local validation in ``parse_decision()``.
+    Two authentication methods (L09), one provider:
+
+    * ``api_key`` (default; historical runs): an OpenAI API key, billed through the API. JSON mode
+      (``text.format = json_object``): the Sentinel decision contract carries free-form tool
+      arguments, which a strict Structured Outputs schema cannot express (every object needs fixed
+      properties and ``additionalProperties: false``).
+    * ``chatgpt``: Sign in with ChatGPT, funded by the user's ChatGPT plan. The documented preview
+      requirements apply: ``store: false``, ``stream: true``, the full context in ``input``, no
+      ``previous_response_id``, and none of the unsupported fields (``max_output_tokens``,
+      ``temperature``, ``top_p`` …). JSON mode is not documented for this route, so the request has
+      no ``text.format``; Sentinel's JSON contract in the developer message and the local
+      validation (``parse_decision``) decide. A decision counts only after ``response.completed``.
+
+    Both use the same official endpoint; neither ever falls back to the other.
     """
 
     provider_id = "openai"
@@ -426,24 +456,55 @@ class OpenAIProvider(_CloudProvider):
     # Credentials go only to this official endpoint; OpenAI-compatible servers are L15.
     official_endpoint = "https://api.openai.com/v1"
     thinking_source = "separate thinking text (reasoning content is not requested)"
+    auth_methods = ("api_key", "chatgpt")
+    # Billing of each authentication method; plan usage is never priced as API usage.
+    billing_by_auth = {"api_key": "api", "chatgpt": "chatgpt_plan"}
     # Documented reasoning.effort values; which ones a model accepts is checked by the API itself.
     reasoning_efforts = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+    # Parameters per authentication method; the ChatGPT preview rejects the sampling and length fields.
+    options_by_auth = {"api_key": ("max_output_tokens", "reasoning_effort", "temperature", "top_p"),
+                       "chatgpt": ("reasoning_effort",)}
     # No defaults: an unset parameter is omitted and the model's own default applies.
     default_options: dict[str, Any] = {}
     _QUOTA_CODES = {"insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded",
                     "project_spend_limit_exceeded", "api_key_spend_limit_exceeded",
                     "organization_usage_limit_exceeded"}
+    # Documented errors of ChatGPT plan usage (errors-and-recovery) -> kind, disposition.
+    _CHATGPT_CODES = {
+        "subscription_sharing_user_not_eligible": ("permission", "fail"),
+        "subscription_sharing_usage_limit_exceeded": ("quota", "fail"),
+        "subscription_sharing_usage_unavailable": ("server", "retry"),
+        "subscription_sharing_unsupported_capability": ("invalid_request", "fail"),
+        "subscription_sharing_route_not_supported": ("invalid_request", "fail"),
+        "subscription_sharing_invalid_user": ("authentication", "fail"),
+        "chatpass_v2_scope_not_authorized": ("permission", "fail"),
+        "chatpass_v2_invalid_authorization_context": ("permission", "fail"),
+        "subscription_sharing_user_unavailable": ("server", "retry"),
+    }
+
+    def __init__(self, base_url: str | None = None, auth: str | None = None, account: str | None = None):
+        super().__init__(base_url)
+        self.auth_method = validate_auth(self.provider_id, auth)
+        # The ChatGPT account (ID-token ``sub``) a run is bound to; None outside runs (model lists).
+        self.account = account if self.auth_method == "chatgpt" else None
+
+    @property
+    def billing(self) -> str:
+        return self.billing_by_auth[self.auth_method]
 
     @classmethod
-    def validate_options(cls, options: Any) -> dict[str, Any]:
-        """Accept only the documented, supported OpenAI parameters; reject everything else."""
+    def validate_options(cls, options: Any, auth: str | None = None) -> dict[str, Any]:
+        """Accept only the documented, supported parameters of the authentication method."""
+        auth = validate_auth(cls.provider_id, auth)
         if not isinstance(options, dict):
             raise ProviderError(cls.provider_id, "configuration", "OpenAI parameters must be an object")
-        unknown = sorted(set(options) - {"max_output_tokens", "reasoning_effort", "temperature", "top_p"})
+        allowed = cls.options_by_auth[auth]
+        unknown = sorted(key for key in set(options) - set(allowed) if auth == "api_key" or options[key] is not None)
         if unknown:
+            where = "with Sign in with ChatGPT (preview) " if auth == "chatgpt" else ""
             raise ProviderError(cls.provider_id, "configuration",
-                                f"Unsupported OpenAI parameters: {', '.join(unknown)} (supported: "
-                                "max_output_tokens, reasoning_effort, temperature, top_p)")
+                                f"Unsupported OpenAI parameters {where}: {', '.join(unknown)} "
+                                f"(supported: {', '.join(allowed)})".replace(" :", ":"))
         result: dict[str, Any] = {}
         for key, value in options.items():
             if value is None:
@@ -451,7 +512,12 @@ class OpenAIProvider(_CloudProvider):
             number = isinstance(value, (int, float)) and not isinstance(value, bool)
             if key == "max_output_tokens" and not (isinstance(value, int) and not isinstance(value, bool) and value >= 16):
                 raise ProviderError(cls.provider_id, "configuration", "max_output_tokens must be an integer >= 16")
-            if key == "reasoning_effort" and value not in cls.reasoning_efforts:
+            if key == "reasoning_effort" and auth == "chatgpt":
+                # The account's model list reports each model's levels (e.g. "ultra"); the API checks them.
+                if not (isinstance(value, str) and re.fullmatch(r"[a-z]{1,20}", value)):
+                    raise ProviderError(cls.provider_id, "configuration",
+                                        "reasoning_effort must be a level reported for the ChatGPT model")
+            elif key == "reasoning_effort" and value not in cls.reasoning_efforts:
                 raise ProviderError(cls.provider_id, "configuration",
                                     f"reasoning_effort must be one of {', '.join(cls.reasoning_efforts)}")
             if key == "temperature" and not (number and 0 <= value <= 2):
@@ -465,30 +531,50 @@ class OpenAIProvider(_CloudProvider):
         """Project (``provider_options``) or run snapshot -> the parameters this run sends."""
         if isinstance(configured, dict) and isinstance(configured.get("provider_options"), dict):
             configured = configured["provider_options"]
-        return self.validate_options(configured if isinstance(configured, dict) else {})
+        return self.validate_options(configured if isinstance(configured, dict) else {}, self.auth_method)
+
+    def _access_token(self, force: bool = False) -> str:
+        try:
+            return chatgpt_auth.access_token(force_refresh=force, account=self.account)
+        except chatgpt_auth.ChatGPTAuthError as exc:
+            raise ProviderError(self.provider_id, exc.kind, f"ChatGPT: {exc}",
+                                disposition="retry" if exc.temporary else "fail") from exc
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._key()}", "User-Agent": f"reaper-ai/{_version}"}
+        token = self._access_token() if self.auth_method == "chatgpt" else self._key()
+        return {"Authorization": f"Bearer {token}", "User-Agent": f"reaper-ai/{_version}"}
 
     def _http_error(self, response: httpx.Response, action: str) -> ProviderError:
         status = response.status_code
         try:
-            error = response.json().get("error")
-        except (ValueError, AttributeError):
-            error = None
+            payload = response.json()
+        except ValueError:
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
         error = error if isinstance(error, dict) else {}
-        message = error.get("message") if isinstance(error.get("message"), str) else response.text[:500]
+        # The ChatGPT route answers admission failures with {"detail": "..."} (diagnostic text only).
+        detail_text = payload.get("detail") if isinstance(payload, dict) and isinstance(payload.get("detail"), str) else None
+        message = error.get("message") if isinstance(error.get("message"), str) else detail_text or response.text[:500]
         code = str(error.get("code") or "")
         error_type = str(error.get("type") or "")
         detail = f"OpenAI {action} failed with HTTP {status}" + (f" ({code or error_type})" if code or error_type else "")
         detail += f": {message}"
+        if error.get("param"):
+            detail += f" (param {str(error['param'])[:100]})"
         context = code == "context_length_exceeded" or ("context" in message.lower() and "length" in message.lower())
-        if status == 401:
+        if code in self._CHATGPT_CODES:
+            kind, disposition = self._CHATGPT_CODES[code]
+            detail += self._chatgpt_hint(kind)
+        elif status == 401:
             kind, disposition = "authentication", "fail"
+            if self.auth_method == "chatgpt":
+                detail += " – ChatGPT sign-in not accepted; sign in again under Settings > Model providers > OpenAI"
         elif status == 403:
             kind, disposition = "permission", "fail"
         elif status == 404 or code == "model_not_found":
             kind, disposition = "model_unavailable", "fail"
+            if self.auth_method == "chatgpt":
+                detail += " – reload the model list of the signed-in ChatGPT account"
         elif status in (400, 413, 422) and context:
             kind, disposition = "context_overflow", "fail"
         elif status in (400, 422):
@@ -504,9 +590,47 @@ class OpenAIProvider(_CloudProvider):
         return ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
                              retry_after=_retry_after(response))
 
+    @staticmethod
+    def _chatgpt_hint(kind: str) -> str:
+        if kind == "quota":
+            return (f" – ChatGPT usage limit reached; review it at {chatgpt_auth.USAGE_URL}. "
+                    "REAPER-AI does not switch to API-key billing.")
+        if kind == "permission":
+            return " – ChatGPT plan usage is not available for this account, workspace, or region."
+        if kind == "authentication":
+            return " – sign in with ChatGPT again under Settings > Model providers > OpenAI."
+        return ""
+
     def list_models(self, timeout: float = 10.0) -> list[str]:
-        """Model IDs the API key can use (``GET /v1/models``); the list carries no capabilities."""
+        """Model IDs of the authentication method (``GET /v1/models``); the list carries no capabilities.
+
+        With an API key: the ``data`` list of the API. With ChatGPT: the account's ``models`` list,
+        documented with ``slug`` and ``visibility``; only ``visibility == "list"`` entries are offered.
+        """
         payload = self._send("GET", "/models", timeout, "models request")
+        if self.auth_method == "chatgpt":
+            models = payload.get("models")
+            if not isinstance(models, list):
+                raise ProviderError(self.provider_id, "invalid_response",
+                                    "Invalid ChatGPT models response: no models list")
+            slugs = [item["slug"] for item in models if isinstance(item, dict) and isinstance(item.get("slug"), str)
+                     and item.get("visibility") == "list"]
+            # The response also reports each model's reasoning levels (``supported_reasoning_levels``,
+            # ``default_reasoning_level``; not part of the documented fields). They are copied only as
+            # reported, so the GUI offers exactly these; the API still decides.
+            self.capabilities = {}
+            for item in models:
+                if not (isinstance(item, dict) and item.get("slug") in slugs):
+                    continue
+                levels = item.get("supported_reasoning_levels")
+                efforts = [level["effort"] for level in levels if isinstance(level, dict)
+                           and isinstance(level.get("effort"), str)] if isinstance(levels, list) else []
+                caps: dict[str, Any] = {"reasoning_effort": efforts} if efforts else {}
+                if isinstance(item.get("default_reasoning_level"), str):
+                    caps["default_reasoning_effort"] = item["default_reasoning_level"]
+                if caps:
+                    self.capabilities[item["slug"]] = caps
+            return sorted(set(slugs), key=str.casefold)
         data = payload.get("data")
         if not isinstance(data, list):
             raise ProviderError(self.provider_id, "invalid_response", "Invalid OpenAI models response: no data list")
@@ -525,7 +649,7 @@ class OpenAIProvider(_CloudProvider):
 
     def request_body(self, request: ModelRequest) -> dict[str, Any]:
         try:
-            options = self.validate_options(request.options)
+            options = self.validate_options(request.options, self.auth_method)
         except ProviderError as exc:
             exc.disposition = "fail"
             raise
@@ -534,40 +658,22 @@ class OpenAIProvider(_CloudProvider):
             # Sentinel's system prompt (with "JSON", which JSON mode requires) and the full decision context.
             "input": [{"role": "developer", "content": request.system},
                       {"role": "user", "content": request.user}],
-            "text": {"format": {"type": "json_object"}},
             # No provider-side response storage and no conversation state: every call is self-contained.
             "store": False,
         }
-        for key in ("max_output_tokens", "temperature", "top_p"):
-            if key in options:
-                body[key] = options[key]
+        if self.auth_method == "chatgpt":
+            body["stream"] = True
+        else:
+            body["text"] = {"format": {"type": "json_object"}}
+            for key in ("max_output_tokens", "temperature", "top_p"):
+                if key in options:
+                    body[key] = options[key]
         if "reasoning_effort" in options:
             body["reasoning"] = {"effort": options["reasoning_effort"]}
         return body
 
-    def decide(self, request: ModelRequest) -> ModelResponse:
-        payload = self._send("POST", "/responses", request.effective_timeout(), "responses request",
-                             self.request_body(request))
-        usage = self._usage(payload)
-        status = payload.get("status")
-
-        def failure(kind: str, message: str, disposition: str = "observe") -> ProviderError:
-            error = ProviderError(self.provider_id, kind, message, disposition=disposition)
-            error.usage = usage
-            return error
-
-        if status == "failed":
-            error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
-            code = str(error.get("code") or "")
-            kind, disposition = {"rate_limit_exceeded": ("rate_limit", "retry"),
-                                 "server_error": ("server", "retry")}.get(code, ("http", "fail"))
-            raise failure(kind, f"OpenAI response failed ({code or 'unknown'}): {error.get('message', '')}",
-                          disposition)
-        if status == "incomplete":
-            details = payload.get("incomplete_details") if isinstance(payload.get("incomplete_details"), dict) else {}
-            reason = str(details.get("reason") or "unknown")
-            kind = "refusal" if reason == "content_filter" else "incomplete"
-            raise failure(kind, f"OpenAI response incomplete: {reason}")
+    @staticmethod
+    def _output(payload: dict) -> tuple[list[str], list[str]]:
         texts, refusals = [], []
         for item in payload.get("output") or []:
             if not isinstance(item, dict) or item.get("type") != "message":
@@ -577,15 +683,128 @@ class OpenAIProvider(_CloudProvider):
                     texts.append(part["text"])
                 elif isinstance(part, dict) and part.get("type") == "refusal":
                     refusals.append(str(part.get("refusal", "")))
-        if refusals and not texts:
-            raise failure("refusal", f"OpenAI model refused: {' '.join(refusals)[:500]}")
+        return texts, refusals
+
+    def _failure(self, kind: str, message: str, usage: dict | None, disposition: str = "observe") -> ProviderError:
+        error = ProviderError(self.provider_id, kind, message, disposition=disposition)
+        error.usage = usage
+        return error
+
+    def _failed_response(self, error: Any, usage: dict | None) -> ProviderError:
+        """``status: failed`` (non-streaming), ``response.failed`` or an ``error`` event."""
+        error = error if isinstance(error, dict) else {}
+        code = str(error.get("code") or "")
+        kind, disposition = {"rate_limit_exceeded": ("rate_limit", "retry"), "server_error": ("server", "retry"),
+                             **self._CHATGPT_CODES}.get(code, ("http", "fail"))
+        message = f"OpenAI response failed ({code or 'unknown'}): {error.get('message', '')}"
+        if code in self._CHATGPT_CODES:
+            message += self._chatgpt_hint(kind)
+        return self._failure(kind, message, usage, disposition)
+
+    def _incomplete(self, payload: dict, usage: dict | None) -> ProviderError:
+        details = payload.get("incomplete_details") if isinstance(payload.get("incomplete_details"), dict) else {}
+        reason = str(details.get("reason") or "unknown")
+        return self._failure("refusal" if reason == "content_filter" else "incomplete",
+                             f"OpenAI response incomplete: {reason}", usage)
+
+    def _decision(self, request: ModelRequest, payload: dict, usage: dict, text: str) -> ModelResponse:
+        texts, refusals = self._output(payload)
+        text = "".join(texts) if texts else text
+        if refusals and not text:
+            raise self._failure("refusal", f"OpenAI model refused: {' '.join(refusals)[:500]}", usage)
+        raw = (_strip_code_fence(text) if self.auth_method == "chatgpt" else text) if text else None
         try:
-            decision = parse_decision(self.provider_id, "".join(texts) if texts else None)
+            decision = parse_decision(self.provider_id, raw)
         except ProviderError as exc:
             exc.usage = usage
             raise
         info = {key: payload[key] for key in ("model", "status") if key in payload}
+        info["billing"] = self.billing
         return ModelResponse(provider=self.provider_id, model=request.model, decision=decision, info=info, **usage)
+
+    def decide(self, request: ModelRequest) -> ModelResponse:
+        if self.auth_method == "chatgpt":
+            return self._decide_stream(request)
+        payload = self._send("POST", "/responses", request.effective_timeout(), "responses request",
+                             self.request_body(request))
+        usage = self._usage(payload)
+        status = payload.get("status")
+        if status == "failed":
+            raise self._failed_response(payload.get("error"), usage)
+        if status == "incomplete":
+            raise self._incomplete(payload, usage)
+        return self._decision(request, payload, usage, "")
+
+    def _decide_stream(self, request: ModelRequest) -> ModelResponse:
+        """One streamed Responses call (ChatGPT plan); valid only after ``response.completed``."""
+        body = self.request_body(request)
+        deadline = time.monotonic() + request.effective_timeout()
+        refreshed = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderTimeout(self.provider_id, "OpenAI responses stream timed out")
+            headers = {"Authorization": f"Bearer {self._access_token(force=refreshed)}",
+                       "User-Agent": f"reaper-ai/{_version}", "Accept": "text/event-stream"}
+            try:
+                # Never follow redirects: the token must not reach another host.
+                with httpx.Client(timeout=remaining, follow_redirects=False) as client:
+                    with client.stream("POST", f"{self.base_url}/responses", headers=headers, json=body) as response:
+                        if response.status_code == 401 and not refreshed:
+                            # One forced token refresh, then the same request once more.
+                            refreshed = True
+                            continue
+                        if not response.is_success:
+                            response.read()
+                            raise self._http_error(response, "responses request")
+                        return self._read_stream(request, response, deadline)
+            except httpx.TimeoutException as exc:
+                raise ProviderTimeout(self.provider_id, f"OpenAI responses stream timed out: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise ProviderError(self.provider_id, "connection",
+                                    f"OpenAI responses stream interrupted: {type(exc).__name__}",
+                                    disposition="retry") from exc
+
+    @staticmethod
+    def _events(response: httpx.Response, deadline: float):
+        """Server-sent events -> the JSON text of each ``data`` field."""
+        data: list[str] = []
+        for line in response.iter_lines():
+            if time.monotonic() > deadline:
+                raise ProviderTimeout(OpenAIProvider.provider_id, "OpenAI responses stream timed out")
+            if not line:
+                if data:
+                    yield "\n".join(data)
+                    data = []
+            elif line.startswith("data:"):
+                data.append(line[5:][1:] if line[5:6] == " " else line[5:])
+        if data:
+            yield "\n".join(data)
+
+    def _read_stream(self, request: ModelRequest, response: httpx.Response, deadline: float) -> ModelResponse:
+        deltas: list[str] = []
+        for raw in self._events(response, deadline):
+            if raw == "[DONE]":
+                continue
+            try:
+                event = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ProviderError(self.provider_id, "invalid_response", f"Invalid stream event: {exc}") from exc
+            kind = event.get("type") if isinstance(event, dict) else None
+            payload = event.get("response") if isinstance(event, dict) and isinstance(event.get("response"), dict) else {}
+            if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
+                deltas.append(event["delta"])
+            elif kind == "response.completed":
+                return self._decision(request, payload, self._usage(payload), "".join(deltas))
+            elif kind == "response.failed":
+                raise self._failed_response(payload.get("error"), self._usage(payload))
+            elif kind == "response.incomplete":
+                raise self._incomplete(payload, self._usage(payload))
+            elif kind == "error":
+                raise self._failed_response(event.get("error") if isinstance(event.get("error"), dict) else event, None)
+        # Interrupted: a partial answer is never a decision.
+        raise ProviderError(self.provider_id, "connection", "OpenAI responses stream ended without response.completed",
+                            disposition="retry")
 
 
 class AnthropicProvider(_CloudProvider):
@@ -787,13 +1006,6 @@ class AnthropicProvider(_CloudProvider):
             body["output_config"] = {"effort": options["effort"]}
         return body
 
-    @staticmethod
-    def _unfenced(text: str) -> str:
-        """Without a JSON format constraint, accept one Markdown code fence around the whole answer."""
-        stripped = text.strip()
-        match = re.fullmatch(r"```[A-Za-z]*\n(.*)\n```", stripped, flags=re.DOTALL)
-        return match.group(1) if match else text
-
     def decide(self, request: ModelRequest) -> ModelResponse:
         payload = self._send("POST", "/messages", request.effective_timeout(), "messages request",
                              self.request_body(request))
@@ -823,7 +1035,7 @@ class AnthropicProvider(_CloudProvider):
         if stop_reason not in ("end_turn", "stop_sequence"):
             raise failure("invalid_response", f"Unexpected Anthropic stop_reason: {stop_reason}")
         try:
-            decision = parse_decision(self.provider_id, self._unfenced("".join(texts)) if texts else None)
+            decision = parse_decision(self.provider_id, _strip_code_fence("".join(texts)) if texts else None)
         except ProviderError as exc:
             exc.usage, exc.thinking = usage, thinking
             raise
@@ -847,13 +1059,33 @@ def provider_class(provider_id: str) -> type:
     return factory
 
 
-def get_provider(provider_id: str = DEFAULT_PROVIDER,
-                 endpoint: str | None = None) -> OllamaProvider | OpenAIProvider | AnthropicProvider:
+def validate_auth(provider_id: str, auth: str | None) -> str | None:
+    """The authentication method of a provider (L09). Only OpenAI has a choice; unset means API key.
+
+    Historical runs and projects without a recorded method therefore keep API-key authentication.
+    """
+    if provider_id != "openai":
+        if auth not in (None, ""):
+            raise ProviderError(provider_id, "configuration", f"Provider {provider_id} has no authentication choice")
+        return None
+    auth = auth or "api_key"
+    if auth not in OpenAIProvider.auth_methods:
+        raise ProviderError(provider_id, "configuration",
+                            f"Unknown OpenAI authentication method: {auth} (api_key or chatgpt)", disposition="fail")
+    return auth
+
+
+def get_provider(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None = None, auth: str | None = None,
+                 account: str | None = None) -> OllamaProvider | OpenAIProvider | AnthropicProvider:
     """Return the provider for an ID; an unknown ID is an explicit error, never a fallback.
 
-    ``endpoint`` overrides the provider's default base URL (Ollama: ``REAPER_OLLAMA_URL``).
+    ``endpoint`` overrides the provider's default base URL (Ollama: ``REAPER_OLLAMA_URL``);
+    ``auth`` selects OpenAI's authentication method (``api_key`` or ``chatgpt``).
     """
     factory = _PROVIDERS.get(provider_id)
     if factory is None:
         raise ProviderError(provider_id, "configuration", f"Unknown model provider: {provider_id}")
+    if factory is OpenAIProvider:
+        return factory(validate_endpoint(provider_id, endpoint), auth, account)
+    validate_auth(provider_id, auth)
     return factory(validate_endpoint(provider_id, endpoint))

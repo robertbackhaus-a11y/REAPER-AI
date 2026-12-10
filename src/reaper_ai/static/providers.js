@@ -4,6 +4,8 @@
 // provider-dependent model configuration of a project. API keys are only ever sent to
 // the REAPER-AI API in an explicit save request; they are never kept in the page, in
 // localStorage, or in sessionStorage, and the API never returns them.
+// L09: OpenAI also offers Sign in with ChatGPT. The sign-in runs in the browser at OpenAI; the
+// page only ever sees the sign-in state (account, plan-usage grant), never a token.
 'use strict';
 
 (function (root) {
@@ -39,9 +41,33 @@
     return result;
   }
 
+  const billingLabels = { api: 'API-Abrechnung (kostenpflichtig pro Token)', chatgpt_plan: 'ChatGPT-Abonnement (Nutzungslimits des Plans)' };
+
+  // Parameters an OpenAI authentication method supports (Sign in with ChatGPT: only reasoning_effort).
+  function supportedOptions(info, auth) {
+    return info?.options_by_auth?.[auth] || Object.keys(fields.openai);
+  }
+
+  // Readable ChatGPT sign-in state (no tokens are ever part of it).
+  function chatgptText(status) {
+    if (!status) return 'Status unbekannt.';
+    if (!status.available) return 'Sign in with ChatGPT benötigt den Windows Credential Manager; auf dieser Plattform nicht verfügbar.';
+    const login = status.login?.status === 'pending' ? ' · Anmeldung im Browser läuft …' : '';
+    if (!status.signed_in) {
+      const failed = status.login && ['failed', 'expired'].includes(status.login.status) ? ` · Letzte Anmeldung fehlgeschlagen: ${status.login.error}` : '';
+      return `Nicht angemeldet${login}${failed}`;
+    }
+    const account = status.account?.email || status.account?.name || 'Konto ohne E-Mail-Angabe';
+    const plan = status.plan_usage ? 'Nutzung des ChatGPT-Kontingents erlaubt' : 'Nutzung des ChatGPT-Kontingents NICHT erlaubt (bei der Anmeldung nicht freigegeben)';
+    return `Angemeldet als ${account} · ${plan}${login}`;
+  }
+
   // Understandable hint for a provider or connection error message (the message itself is already redacted).
   function errorHint(message) {
     const text = String(message || '');
+    if (/subscription_sharing_usage_limit_exceeded|ChatGPT usage limit/i.test(text)) return 'ChatGPT-Nutzungslimit erreicht: unter chatgpt.com/settings/usage prüfen. Es erfolgt kein Wechsel auf einen API-Key.';
+    if (/Not signed in with ChatGPT|ChatGPT session ended|sign in with ChatGPT again|ChatGPT sign-in not accepted/i.test(text)) return 'Erneut mit ChatGPT anmelden (Einstellungen → Modell-Provider → OpenAI).';
+    if (/plan usage was not granted|not_eligible|plan usage is not available/i.test(text)) return 'ChatGPT-Kontingent für REAPER-AI nicht freigegeben oder für dieses Konto nicht verfügbar.';
     if (/Credential not configured/i.test(text)) return 'Kein API-Key hinterlegt: unter „Modell-Provider (global)“ speichern oder Umgebungsvariable setzen.';
     if (/HTTP 401|authentication/i.test(text)) return 'API-Key ungültig, abgelaufen oder widerrufen.';
     if (/HTTP 403|permission/i.test(text)) return 'Der API-Key hat keine Berechtigung für diese Anfrage.';
@@ -61,9 +87,11 @@
 
   // --- DOM wiring (browser only; uses $, request and info from app.js at call time) ---
   let providerInfo = [], byId = {}, storeInfo = null, savedProject = null, loadToken = 0;
-  let modelList = { provider: '', ok: false, models: [], capabilities: {} };
+  let modelList = { provider: '', auth: null, ok: false, models: [], capabilities: {} };
+  let chatgptPoll = null;
 
   function formProvider() { return $('project-provider').value || 'ollama'; }
+  function formAuth() { return formProvider() === 'openai' ? ($('project-auth').value || 'api_key') : null; }
   function label(provider) { return byId[provider]?.label || providerLabels[provider] || provider; }
   function withHint(message) { const hint = errorHint(message); return hint ? `${message} – ${hint}` : message; }
 
@@ -119,8 +147,87 @@
       const checkRow = element('div', 'provider-row');
       checkRow.append(button('Verbindung prüfen', () => checkProvider(provider, check, result, models)), result);
       card.append(checkRow, models);
+      if (provider.chatgpt) card.append(chatgptBlock(provider));
       list.appendChild(card);
     }
+  }
+
+  // Sign in with ChatGPT: official label, explicit click, browser sign-in at OpenAI, local status only.
+  function chatgptBlock(provider) {
+    const status = provider.chatgpt; const box = element('div', 'chatgpt-auth');
+    box.append(element('strong', '', 'Sign in with ChatGPT · ChatGPT-Abonnement'),
+               element('small', 'muted', 'Alternative zum API-Key: Modellanfragen laufen über die Responses API und werden über das ChatGPT-Kontingent des angemeldeten Kontos abgerechnet, nicht über die API. Projekte wählen die Authentifizierung selbst; es gibt keinen automatischen Wechsel zwischen API-Key und Abonnement.'),
+               element('small', status?.signed_in && status.plan_usage ? 'ok' : status?.signed_in ? 'err' : 'muted', chatgptText(status)));
+    const row = element('div', 'provider-row');
+    if (status?.available) {
+      if (!status.signed_in || !status.plan_usage) {
+        const signIn = button('Sign in with ChatGPT', () => startChatgptLogin(signIn), 'siwc-button');
+        signIn.setAttribute('data-oai-siwc-button', ''); signIn.disabled = status.login?.status === 'pending';
+        row.append(signIn);
+        if (status.login?.status === 'pending') row.append(button('Anmeldung abbrechen', cancelChatgptLogin));
+      }
+      if (status.signed_in) row.append(button('Abmelden', () => chatgptLogout(false), 'secondary danger'));
+      if (status.client_registered) row.append(button('Anderes Konto verwenden', () => chatgptLogout(true), 'secondary danger'));
+      const manage = element('a', '', 'Manage usage'); manage.href = status.usage_url; manage.target = '_blank'; manage.rel = 'noopener noreferrer';
+      row.append(manage);
+    }
+    box.append(row);
+    if (status?.store_error) box.append(element('small', 'err', status.store_error));
+    return box;
+  }
+
+  async function startChatgptLogin(signIn) {
+    // Open the window in the click itself (popup blockers), then point it at OpenAI's sign-in page.
+    const popup = window.open('about:blank', '_blank');
+    signIn.disabled = true;
+    try {
+      const data = await request('/providers/openai/chatgpt/login', { method: 'POST' });
+      if (popup) { popup.opener = null; popup.location.href = data.authorization_url; }
+      else window.open(data.authorization_url, '_blank', 'noopener');
+      info('provider-status', 'Anmeldung bei ChatGPT im neuen Browserfenster abschließen (Konto wählen und die Nutzung des ChatGPT-Kontingents erlauben). Dieser Status aktualisiert sich automatisch.', 'muted');
+      pollChatgpt();
+    } catch (error) { if (popup) popup.close(); signIn.disabled = false; info('provider-status', withHint(error.message), 'err'); }
+  }
+
+  function pollChatgpt() {
+    clearInterval(chatgptPoll); const started = Date.now();
+    chatgptPoll = setInterval(async () => {
+      try {
+        const status = await request('/providers/openai/chatgpt');
+        if (status.login?.status === 'pending' && Date.now() - started < 11 * 60 * 1000) return;
+        clearInterval(chatgptPoll); await loadProviders();
+        if (status.login?.status === 'succeeded') {
+          info('provider-status', status.plan_usage ? 'Mit ChatGPT angemeldet. Projekte können jetzt „Sign in with ChatGPT“ als Authentifizierung wählen.' : 'Mit ChatGPT angemeldet, aber die Nutzung des ChatGPT-Kontingents wurde nicht erlaubt: Modellanfragen sind so nicht möglich. Erneut anmelden und die Nutzung erlauben, oder einen API-Key verwenden.', status.plan_usage ? 'ok' : 'err');
+          if (status.plan_usage && !status.first_use_acknowledged) firstUseNotice(status);
+        } else if (status.login && status.login.status !== 'pending') info('provider-status', `ChatGPT-Anmeldung nicht abgeschlossen: ${status.login.error || status.login.status}`, 'err');
+      } catch (error) { clearInterval(chatgptPoll); info('provider-status', error.message, 'err'); }
+    }, 2000);
+  }
+
+  // One-time notice from OpenAI's UX guidelines, shown after the first sign-in with plan usage.
+  function firstUseNotice(status) {
+    const dialog = element('dialog', 'settings-dialog siwc-dialog'); const form = element('form'); form.method = 'dialog';
+    const link = element('a', '', 'ChatGPT settings'); link.href = status.usage_url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    const body = element('p', '', 'Eligible usage in this app uses your ChatGPT plan. Manage usage in your '); body.append(link, '.');
+    const ok = element('button', '', 'Got it');
+    form.append(element('h3', '', 'You’re using your ChatGPT plan'), body, ok); dialog.append(form);
+    dialog.addEventListener('close', async () => { dialog.remove(); try { await request('/providers/openai/chatgpt/acknowledge', { method: 'POST' }); } catch (error) { info('provider-status', error.message, 'err'); } });
+    document.body.appendChild(dialog); dialog.showModal();
+  }
+
+  async function cancelChatgptLogin() {
+    clearInterval(chatgptPoll);
+    try { await request('/providers/openai/chatgpt/login/cancel', { method: 'POST' }); await loadProviders(); } catch (error) { info('provider-status', error.message, 'err'); }
+  }
+
+  async function chatgptLogout(forget) {
+    const question = forget ? 'ChatGPT abmelden und die Verknüpfung mit diesem Konto vergessen, damit sich ein anderes Konto anmelden kann?' : 'Von ChatGPT abmelden? Die lokalen Zugangsdaten werden entfernt und bei OpenAI widerrufen. Projekte mit „Sign in with ChatGPT“ starten danach keine Runs mehr, bis Sie sich erneut anmelden (kein Wechsel auf einen API-Key).';
+    if (!confirm(question)) return;
+    try {
+      const data = await request('/providers/openai/chatgpt/logout', { method: 'POST', body: JSON.stringify({ forget_account: forget }) });
+      info('provider-status', data.revocation_confirmed === false ? 'Lokale Zugangsdaten entfernt; der Widerruf bei OpenAI konnte nicht bestätigt werden. Zugriff ggf. in den ChatGPT-Einstellungen trennen.' : 'Von ChatGPT abgemeldet; Zugangsdaten entfernt.', data.revocation_confirmed === false ? 'err' : 'ok');
+      await loadProviders(); if (formProvider() === 'openai') loadModelList($('model').value);
+    } catch (error) { info('provider-status', error.message, 'err'); }
   }
 
   async function saveEndpoint(provider, endpoint) {
@@ -155,7 +262,7 @@
       const data = await request(`/models?provider=${encodeURIComponent(provider.provider)}`);
       badge.textContent = 'erreichbar'; badge.className = 'mcp-badge ok';
       result.className = 'ok';
-      result.textContent = `${provider.auth === 'api_key' ? 'API-Key akzeptiert · ' : ''}${data.models.length} Modell(e) unter ${data.endpoint}. Nur die Modellliste wurde abgerufen (keine Generierung, keine Kosten); das ist keine praktische Coding-Abnahme.`;
+      result.textContent = `${provider.auth === 'api_key' ? 'API-Key akzeptiert (Modellliste des API-Keys) · ' : ''}${data.models.length} Modell(e) unter ${data.endpoint}. Nur die Modellliste wurde abgerufen (keine Generierung, keine Kosten); das ist keine praktische Coding-Abnahme.`;
       const summary = element('summary', '', 'Verfügbare Modelle'); const ul = element('ul', 'provider-models');
       for (const name of data.models) ul.appendChild(element('li', '', name));
       models.replaceChildren(summary, ul); models.hidden = !data.models.length;
@@ -194,6 +301,7 @@
     savedProject = project || null;
     fillProviderSelect(project?.provider || 'ollama');
     $('project-endpoint').value = project?.provider_endpoint || '';
+    $('project-auth').value = project?.provider === 'openai' ? project.provider_auth || 'api_key' : 'api_key';
     for (const provider of Object.keys(fields)) setParameterFields(provider, project?.provider === provider ? project.provider_options : {});
     $('timeout').value = project?.run_timeout_seconds ?? 660;
     applyProviderToForm();
@@ -205,6 +313,7 @@
     const provider = formProvider(); const same = savedProject?.provider === provider;
     for (const name of Object.keys(fields)) setParameterFields(name, same && name === provider ? savedProject.provider_options : {});
     $('project-endpoint').value = same && provider === 'ollama' ? savedProject?.provider_endpoint || '' : '';
+    $('project-auth').value = same && provider === 'openai' ? savedProject.provider_auth || 'api_key' : 'api_key';
     applyProviderToForm();
     const note = savedProject && !same && savedProject.provider === 'ollama' && savedProject.provider_endpoint && provider !== 'ollama'
       ? ` Der projektspezifische Ollama-Endpoint ${savedProject.provider_endpoint} wird beim Speichern entfernt.` : '';
@@ -215,16 +324,35 @@
     const provider = formProvider(); const item = byId[provider];
     for (const box of document.querySelectorAll('[data-provider-params]')) box.hidden = box.dataset.providerParams !== provider;
     $('project-endpoint-field').hidden = provider !== 'ollama';
+    $('project-auth-field').hidden = provider !== 'openai';
+    const auth = formAuth(); const allowed = supportedOptions(item, auth || 'api_key');
+    for (const label of document.querySelectorAll('[data-oa-option]')) label.hidden = !allowed.includes(label.dataset.oaOption);
     $('project-endpoint').placeholder = `Globaler Standard: ${byId.ollama?.endpoint || 'http://127.0.0.1:11434'}`;
     const note = $('provider-cloud-note'); note.hidden = item?.location !== 'cloud';
-    note.textContent = item?.location === 'cloud' ? `Cloud-Provider: Projektkontext, Aufträge, Systemprompt, Projektwissen und Quellcode aus dem Workspace können an ${item.label} (${item.endpoint}) übertragen werden. Jede Modellanfrage eines Runs ist beim Provider kostenpflichtig.` : '';
+    const billing = auth === 'chatgpt'
+      ? `Abrechnung: ${billingLabels.chatgpt_plan}. Jede Modellanfrage verbraucht ChatGPT-Kontingent des angemeldeten Kontos; ist es erschöpft, endet der Run (kein automatischer Wechsel auf einen API-Key). Keine Anzeige von API-Kosten.`
+      : `Abrechnung: ${billingLabels.api}. Jede Modellanfrage eines Runs ist beim Provider kostenpflichtig.`;
+    note.textContent = item?.location === 'cloud' ? `Cloud-Provider: Projektkontext, Aufträge, Systemprompt, Projektwissen und Quellcode aus dem Workspace können an ${item.label} (${item.endpoint}) übertragen werden. ${billing}` : '';
     const adaptive = $('an-thinking').value === 'adaptive'; $('an-thinking-display').disabled = !adaptive; if (!adaptive) $('an-thinking-display').value = '';
     applyCapabilities();
   }
 
+  // OpenAI reasoning levels: with ChatGPT the account's model list reports each model's levels and default.
+  function reasoningChoices(model) {
+    const caps = modelList.provider === 'openai' && modelList.auth === 'chatgpt' ? modelList.capabilities?.[model] : null;
+    const values = caps?.reasoning_effort || byId.openai?.parameters?.reasoning_effort || [];
+    const select = $('oa-reasoning-effort'); const current = select.value;
+    const fallback = caps?.default_reasoning_effort ? `(Modell-Standard: ${caps.default_reasoning_effort})` : '(Modell-Standard)';
+    select.replaceChildren(new Option(fallback, ''), ...values.map(value => new Option(value, value)));
+    if (current && !values.includes(current)) select.appendChild(new Option(`${current} (vom Modell nicht gemeldet)`, current));
+    select.value = current;
+  }
+
   function applyCapabilities() {
     const provider = formProvider(); const model = $('model').value; const notes = [];
-    if (provider === 'openai') notes.push('Leere Felder verwenden den Modell-Standard. Welche Werte ein Modell akzeptiert, prüft die OpenAI-API selbst (abgelehnte Werte beenden den Run mit „invalid_request“). Die Modellliste von OpenAI meldet keine Fähigkeiten.');
+    if (provider === 'openai') reasoningChoices(model);
+    if (provider === 'openai' && formAuth() === 'chatgpt') notes.push('Sign in with ChatGPT (Preview): Max Output Tokens, Temperatur und Top P werden in diesem Modus nicht unterstützt und daher nicht angeboten. Antworten werden gestreamt (store: false, stream: true); eine Entscheidung gilt erst nach vollständig abgeschlossenem Stream und lokaler JSON-Prüfung. Die Modellliste ist die des angemeldeten ChatGPT-Kontos.');
+    else if (provider === 'openai') notes.push('Leere Felder verwenden den Modell-Standard. Welche Werte ein Modell akzeptiert, prüft die OpenAI-API selbst (abgelehnte Werte beenden den Run mit „invalid_request“). Die Modellliste von OpenAI meldet keine Fähigkeiten.');
     if (provider === 'anthropic') {
       notes.push('Temperature, Top P und Top K gibt es in der verwendeten API-Version 2026-10-21 nicht mehr. Leere Felder verwenden den Modell-Standard; Max Tokens ist Pflicht (Standard 16000, Thinking zählt mit).');
       const caps = modelList.provider === 'anthropic' ? modelList.capabilities?.[model] : null;
@@ -244,13 +372,14 @@
 
   async function loadModelList(desired) {
     const provider = formProvider(); const endpoint = provider === 'ollama' ? $('project-endpoint').value.trim() : '';
+    const auth = formAuth(); const source = auth === 'chatgpt' ? `${label(provider)} (ChatGPT-Konto)` : label(provider);
     const select = $('model'); const token = ++loadToken;
-    select.disabled = true; info('model-status', `Modelle von ${label(provider)} werden geladen …`, 'muted');
-    const query = new URLSearchParams({ provider }); if (endpoint) query.set('endpoint', endpoint);
+    select.disabled = true; info('model-status', `Modelle von ${source} werden geladen …`, 'muted');
+    const query = new URLSearchParams({ provider }); if (endpoint) query.set('endpoint', endpoint); if (auth) query.set('auth', auth);
     try {
       const data = await request(`/models?${query}`);
       if (token !== loadToken) return modelList.ok;
-      modelList = { provider, ok: true, models: data.models || [], capabilities: data.capabilities || {} };
+      modelList = { provider, auth, ok: true, models: data.models || [], capabilities: data.capabilities || {} };
       const options = modelList.models.map(name => new Option(name, name));
       let wanted = desired;
       if (!wanted && !activeProject) wanted = modelList.models.includes(select.value) ? select.value : modelList.models.includes('qwen3.6:35b') ? 'qwen3.6:35b' : '';
@@ -258,11 +387,11 @@
       if (!wanted) options.unshift(new Option('— Modell wählen —', ''));
       select.replaceChildren(...options); select.value = wanted || '';
       if (wanted && !modelList.models.includes(wanted)) info('model-status', `Modell „${wanted}“ ist bei ${label(provider)} nicht verfügbar; Runs starten erst mit einem verfügbaren Modell.`, 'err');
-      else info('model-status', `${modelList.models.length} Modell(e) von ${label(provider)} (${data.endpoint}).`, 'ok');
+      else info('model-status', `${modelList.models.length} Modell(e) von ${source} (${data.endpoint}).`, 'ok');
       info('api-status', `API verbunden · ${label(provider)}: ${modelList.models.length} Modell(e)`, 'ok');
     } catch (error) {
       if (token !== loadToken) return modelList.ok;
-      modelList = { provider, ok: false, models: [], capabilities: {} };
+      modelList = { provider, auth, ok: false, models: [], capabilities: {} };
       select.replaceChildren(desired ? new Option(`${desired} (nicht geprüft)`, desired) : new Option('— keine Modellliste —', ''));
       select.value = desired || '';
       info('model-status', `Modellliste nicht verfügbar: ${withHint(error.message)}`, 'err');
@@ -274,25 +403,28 @@
   // The provider part of a project save; throws a readable error for an invalid form.
   function projectModelPayload() {
     const provider = formProvider(); const model = $('model').value;
-    const unchanged = savedProject && savedProject.provider === provider && savedProject.model === model;
+    const auth = formAuth();
+    const unchanged = savedProject && savedProject.provider === provider && savedProject.model === model && (savedProject.provider_auth || null) === auth;
     if (!model) throw Error('Modell auswählen');
-    if (!unchanged && !(modelList.provider === provider && modelList.models.includes(model))) throw Error(`Modell „${model}“ ist bei ${label(provider)} nicht verfügbar`);
-    const values = {}; for (const [key, [id]] of Object.entries(fields[provider] || {})) values[key] = $(id).value;
+    if (!unchanged && !(modelList.provider === provider && modelList.auth === auth && modelList.models.includes(model))) throw Error(`Modell „${model}“ ist bei ${label(provider)}${auth === 'chatgpt' ? ' (ChatGPT-Konto)' : ''} nicht verfügbar`);
+    const allowed = provider === 'openai' ? supportedOptions(byId.openai, auth) : null;
+    const values = {}; for (const [key, [id]] of Object.entries(fields[provider] || {})) if (!allowed || allowed.includes(key)) values[key] = $(id).value;
     const timeout = Number($('timeout').value);
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) throw Error('Run-Zeitbudget muss zwischen 1 und 3600 Sekunden liegen');
     return { provider, model, provider_endpoint: provider === 'ollama' ? $('project-endpoint').value.trim() : '',
-             provider_options: providerOptions(provider, values), run_timeout_seconds: timeout };
+             provider_auth: auth || '', provider_options: providerOptions(provider, values), run_timeout_seconds: timeout };
   }
 
   function setup() {
     $('project-provider').addEventListener('change', changeProvider);
+    $('project-auth').addEventListener('change', () => { applyProviderToForm(); loadModelList(savedProject?.provider === 'openai' && (savedProject.provider_auth || 'api_key') === formAuth() ? savedProject.model : ''); });
     $('project-endpoint').addEventListener('change', () => loadModelList($('model').value));
     $('model').addEventListener('change', applyCapabilities);
     for (const id of ['an-thinking', 'an-effort']) $(id).addEventListener('change', applyProviderToForm);
     $('provider-reload').addEventListener('click', loadProviders);
   }
 
-  const api = { providerOptions, errorHint, supported, providerLabels };
+  const api = { providerOptions, errorHint, supported, providerLabels, supportedOptions, chatgptText, billingLabels };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else Object.assign(root, { Providers: { ...api, loadProviders, fillProjectModel, loadModelList, projectModelPayload, formProvider, setup } });
 })(typeof window !== 'undefined' ? window : globalThis);

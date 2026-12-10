@@ -21,11 +21,11 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from reaper_ai import __version__, credential_store, mcp_client, tools
+from reaper_ai import __version__, chatgpt_auth, credential_store, mcp_client, tools
 from reaper_ai.persistence import StorageError, Store
-from reaper_ai.providers import (DEFAULT_PROVIDER, PROVIDER_IDS, ProviderError, credential_environment,
-                                 credential_status, enable_credential_store, get_provider, provider_class,
-                                 take_credentials, validate_endpoint)
+from reaper_ai.providers import (DEFAULT_PROVIDER, PROVIDER_IDS, OpenAIProvider, ProviderError,
+                                 credential_environment, credential_status, enable_credential_store, get_provider,
+                                 provider_class, take_credentials, validate_auth, validate_endpoint)
 from reaper_ai.repository_index import RepositoryIndexError, refresh_project_index
 
 # Provider credentials leave the API's environment before any child process starts; only a
@@ -333,24 +333,59 @@ def _global_endpoint(provider_id: str) -> str | None:
         raise _storage_failure(exc) from exc
 
 
-def _provider_or_422(provider_id: str, endpoint: str | None = None, *, credential: bool = False):
+def _provider_or_422(provider_id: str, endpoint: str | None = None, *, auth: str | None = None,
+                     credential: bool = False, account: str | None = None):
     """Resolve a configured provider; unknown IDs, bad endpoints and missing credentials fail explicitly.
 
     Endpoint order: the given (project or run) endpoint, the global provider setting, then the
     provider's own default (Ollama: ``REAPER_OLLAMA_URL``, then http://127.0.0.1:11434).
+    ``auth`` is OpenAI's authentication method; ChatGPT requires a sign-in with granted plan usage
+    and never uses an API key instead.
     """
     try:
-        provider = get_provider(provider_id, endpoint or _global_endpoint(provider_id))
+        provider = get_provider(provider_id, endpoint or _global_endpoint(provider_id), auth)
         if credential:
-            credential_environment(provider_id)
+            credential_environment(provider_id, auth)
+            if getattr(provider, "auth_method", None) == "chatgpt":
+                _chatgpt_ready(account)
     except ProviderError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return provider
 
 
-def _installed_models(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None = None) -> list[str]:
+def _chatgpt_ready(account: str | None = None) -> str:
+    """A run with ChatGPT plan usage needs a sign-in that granted chatgpt.tokens.use.direct.
+
+    Returns the connected account (ID-token subject). ``account`` is the account a recorded run
+    started with: recovery never continues on another account's plan.
+    """
+    try:
+        tokens = chatgpt_auth.load_tokens()
+    except chatgpt_auth.ChatGPTAuthError as exc:
+        raise ProviderError("openai", "configuration", str(exc)) from exc
+    if tokens is None:
+        raise ProviderError("openai", "configuration", "Not signed in with ChatGPT: sign in under Settings > "
+                            "Model providers > OpenAI (no automatic switch to an API key)")
+    if chatgpt_auth.PLAN_SCOPE not in chatgpt_auth.granted_scopes(tokens):
+        raise ProviderError("openai", "configuration", "ChatGPT plan usage was not granted: sign in again and "
+                            "allow ChatGPT plan usage (no automatic switch to an API key)")
+    if account and tokens.get("sub") != account:
+        raise ProviderError("openai", "configuration", "This run was started with another ChatGPT account than the "
+                            "one connected now; sign in with that account again to resume it (no account switch)")
+    return tokens.get("sub") or ""
+
+
+def _chatgpt_account() -> str:
+    try:
+        return _chatgpt_ready()
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _installed_models(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None = None,
+                      auth: str | None = None) -> list[str]:
     # The run's provider and endpoint list the models; the engine child uses the same configuration.
-    provider = _provider_or_422(provider_id, endpoint)
+    provider = _provider_or_422(provider_id, endpoint, auth=auth)
     try:
         return provider.list_models()
     except ProviderError as exc:
@@ -359,16 +394,35 @@ def _installed_models(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None 
         raise HTTPException(status_code=status, detail=f"{provider.label} models unavailable: {exc}") from exc
 
 
-def _engine_environment(provider_id: str, endpoint: str | None, model: str, model_options: dict) -> dict[str, str]:
+def _run_models(provider_id: str, endpoint: str | None, auth: str | None) -> list[str]:
+    """The model list a run is checked against: the ChatGPT account's list for plan-funded runs."""
+    if auth == "chatgpt":
+        return _installed_models(provider_id, endpoint, auth)
+    return _installed_models(provider_id, endpoint)
+
+
+def _engine_environment(provider_id: str, endpoint: str | None, model: str, model_options: dict,
+                        auth: str | None = None, account: str | None = None) -> dict[str, str]:
     """Supervisor and engine environment with the run's own model configuration.
 
     The API environment no longer holds provider credentials; only the credential of the
     run's provider is added, so other providers' keys never reach the run's processes.
+    Sign in with ChatGPT adds no credential at all: the engine reads its OAuth tokens from the
+    credential store, and the run has no API key to fall back to.
     """
     env = os.environ.copy()
-    env.update(credential_environment(provider_id))
+    auth = validate_auth(provider_id, auth)
+    env.update(credential_environment(provider_id, auth))
+    if auth == "chatgpt":
+        env.pop(OpenAIProvider.credential_env, None)
     env["REAPER_PROVIDER"] = provider_id
     env.pop("REAPER_PROVIDER_ENDPOINT", None)
+    env.pop("REAPER_PROVIDER_AUTH", None)
+    env.pop("REAPER_PROVIDER_ACCOUNT", None)
+    if auth:
+        env["REAPER_PROVIDER_AUTH"] = auth
+    if auth == "chatgpt" and account:
+        env["REAPER_PROVIDER_ACCOUNT"] = account
     if endpoint:
         env["REAPER_PROVIDER_ENDPOINT"] = endpoint
     env["REAPER_MODEL"] = model
@@ -377,11 +431,13 @@ def _engine_environment(provider_id: str, endpoint: str | None, model: str, mode
 
 
 @app.get("/models")
-def get_models(provider: str | None = None, project_id: str | None = None, endpoint: str | None = None):
+def get_models(provider: str | None = None, project_id: str | None = None, endpoint: str | None = None,
+               auth: str | None = None):
     """Models of the default provider, of ``provider`` (optionally at an unsaved ``endpoint``), or of a project.
 
     Listing models never generates anything. Anthropic also reports per-model limits and the
-    thinking types and effort levels each model supports (``capabilities``).
+    thinking types and effort levels each model supports (``capabilities``). For OpenAI, ``auth``
+    selects the list: the API key's models or the signed-in ChatGPT account's models.
     """
     if project_id:
         if endpoint:
@@ -390,8 +446,14 @@ def get_models(provider: str | None = None, project_id: str | None = None, endpo
         if provider is not None and provider != project["provider"]:
             raise HTTPException(status_code=422, detail="provider does not match the project's provider")
         provider, endpoint = project["provider"], project.get("provider_endpoint")
+        auth = auth or project.get("provider_auth")
     provider = provider or DEFAULT_PROVIDER
-    resolved = _provider_or_422(provider, endpoint)
+    resolved = _provider_or_422(provider, endpoint, auth=auth)
+    if getattr(resolved, "auth_method", None) == "chatgpt":
+        try:
+            _chatgpt_ready()
+        except ProviderError as exc:
+            raise HTTPException(status_code=422, detail=f"OpenAI models unavailable: {exc}") from exc
     try:
         models = resolved.list_models()
     except ProviderError as exc:
@@ -429,7 +491,131 @@ def _provider_info(provider_id: str) -> dict:
         ("reasoning_effort", "reasoning_efforts"), ("effort", "efforts"), ("thinking", "thinking_types"),
         ("thinking_display", "thinking_displays")) if hasattr(cls, attr)}
     info["defaults"] = dict(cls.default_options)
+    if provider_id == OpenAIProvider.provider_id:
+        # L09: API key or Sign in with ChatGPT; parameters and billing differ per method.
+        info["auth_methods"] = list(cls.auth_methods)
+        info["options_by_auth"] = {key: list(value) for key, value in cls.options_by_auth.items()}
+        info["billing_by_auth"] = dict(cls.billing_by_auth)
+        info["chatgpt"] = _chatgpt_status()
     return info
+
+
+# --- Sign in with ChatGPT (L09) ------------------------------------------------------------------
+# The browser sign-in runs on its own loopback listener (chatgpt_auth.LoginFlow), not on this API:
+# the API's Host validation and request guard stay unchanged. Starting, cancelling and signing out
+# are state-changing requests and pass _request_guard like every other one.
+_chatgpt_lock = threading.Lock()
+_chatgpt_login: chatgpt_auth.LoginFlow | None = None
+
+
+def _chatgpt_registration() -> dict:
+    try:
+        return _store.provider_registration(OpenAIProvider.provider_id)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+
+
+def _chatgpt_status() -> dict:
+    """Sign-in state without any token: account, plan-usage grant, and the pending sign-in."""
+    registration = _chatgpt_registration()
+    try:
+        tokens, error = chatgpt_auth.load_tokens(), None
+    except chatgpt_auth.ChatGPTAuthError as exc:
+        tokens, error = None, str(exc)
+    scopes = chatgpt_auth.granted_scopes(tokens)
+    login = _chatgpt_login
+    return {"available": credential_store.available(), "signed_in": tokens is not None,
+            "plan_usage": tokens is not None and chatgpt_auth.PLAN_SCOPE in scopes, "scopes": scopes,
+            "account": {key: registration[key] for key in ("email", "name") if registration.get(key)}
+            if tokens is not None else {},
+            "client_registered": bool(registration.get("client_id")),
+            "connected_at": registration.get("connected_at") if tokens is not None else None,
+            "first_use_acknowledged": bool(registration.get("first_use_acknowledged")),
+            "login": {"status": login.status, "error": login.error} if login is not None else None,
+            "usage_url": chatgpt_auth.USAGE_URL, "store_error": error}
+
+
+def _chatgpt_or_409() -> None:
+    if not credential_store.available():
+        raise HTTPException(status_code=409, detail="Sign in with ChatGPT needs the Windows Credential Manager; "
+                                                    "no operating-system credential store on this platform")
+
+
+@app.get("/providers/openai/chatgpt")
+def chatgpt_status():
+    return _chatgpt_status()
+
+
+@app.post("/providers/openai/chatgpt/login")
+def chatgpt_login():
+    """Start a browser sign-in; the page opens the returned URL after the user's click."""
+    global _chatgpt_login
+    _chatgpt_or_409()
+    with _chatgpt_lock:
+        if _chatgpt_login is not None:
+            _chatgpt_login.cancel()
+        registration = _chatgpt_registration()
+        if not registration.get("host_id"):
+            # Chosen and persisted once, before the first sign-in (ext_agent_host_id).
+            registration["host_id"] = chatgpt_auth.new_host_id()
+            _store.set_provider_registration(OpenAIProvider.provider_id, registration)
+
+        def saved(updated: dict) -> None:
+            current = _chatgpt_registration()
+            _store.set_provider_registration(OpenAIProvider.provider_id, {**current, **updated})
+
+        flow = chatgpt_auth.LoginFlow(registration, saved)
+        try:
+            url = flow.start()
+        except chatgpt_auth.ChatGPTAuthError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        _chatgpt_login = flow
+    return {"authorization_url": url, "expires_in": chatgpt_auth.LOGIN_TIMEOUT_SECONDS}
+
+
+@app.post("/providers/openai/chatgpt/login/cancel")
+def chatgpt_login_cancel():
+    with _chatgpt_lock:
+        if _chatgpt_login is not None:
+            _chatgpt_login.cancel()
+    return _chatgpt_status()
+
+
+class ChatGPTLogoutRequest(BaseModel):
+    # Also forget the issued client and account, so another ChatGPT account can sign in next.
+    forget_account: bool = False
+
+
+@app.post("/providers/openai/chatgpt/logout")
+def chatgpt_logout(request: ChatGPTLogoutRequest):
+    """Revoke the refresh token at OpenAI and remove the local tokens; the host ID stays."""
+    _chatgpt_or_409()
+    try:
+        confirmed = chatgpt_auth.revoke_and_clear()
+    except chatgpt_auth.ChatGPTAuthError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    registration = _chatgpt_registration()
+    if request.forget_account:
+        registration = {"host_id": registration["host_id"]} if registration.get("host_id") else {}
+    else:
+        registration["plan_usage"] = None
+    try:
+        _store.set_provider_registration(OpenAIProvider.provider_id, registration)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    return {**_chatgpt_status(), "revocation_confirmed": confirmed}
+
+
+@app.post("/providers/openai/chatgpt/acknowledge")
+def chatgpt_acknowledge():
+    """The user saw the one-time notice that eligible usage uses their ChatGPT plan."""
+    registration = _chatgpt_registration()
+    registration["first_use_acknowledged"] = True
+    try:
+        _store.set_provider_registration(OpenAIProvider.provider_id, registration)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    return _chatgpt_status()
 
 
 @app.get("/providers")
@@ -508,9 +694,11 @@ def delete_provider_credential(provider_id: str):
     return _provider_info(provider_id)
 
 
-def _validated_provider_options(provider_id: str, options: dict) -> dict:
+def _validated_provider_options(provider_id: str, options: dict, auth: str | None = None) -> dict:
     try:
-        return get_provider(provider_id).validate_options(options)
+        provider = get_provider(provider_id, auth=auth)
+        return provider.model_options(options) if provider_id == OpenAIProvider.provider_id \
+            else provider.validate_options(options)
     except ProviderError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -538,6 +726,8 @@ class ProjectCreateRequest(BaseModel):
     # Provider-specific model parameters (OpenAI: max_output_tokens, reasoning_effort, temperature, top_p;
     # Anthropic: max_tokens, effort, thinking, thinking_display).
     provider_options: dict[str, Any] = Field(default_factory=dict)
+    # OpenAI authentication (L09): api_key (default) or chatgpt; other providers have none.
+    provider_auth: str | None = Field(default=None, max_length=32)
     # Default run time budget for runs and tasks started from the GUI.
     run_timeout_seconds: int = Field(default=660, ge=1, le=3600)
 
@@ -557,6 +747,8 @@ class ProjectUpdateRequest(BaseModel):
     # "" returns to the provider's default endpoint.
     provider_endpoint: str | None = Field(default=None, max_length=2_000)
     provider_options: dict[str, Any] | None = None
+    # OpenAI authentication (L09): api_key or chatgpt.
+    provider_auth: str | None = Field(default=None, max_length=32)
     run_timeout_seconds: int | None = Field(default=None, ge=1, le=3600)
 
 
@@ -661,12 +853,14 @@ def create_project(request: ProjectCreateRequest):
     else:
         workspace = ""
     servers = _validate_mcp_selection(request.mcp_servers)
-    _provider_or_422(request.provider, request.provider_endpoint)
+    provider = _provider_or_422(request.provider, request.provider_endpoint, auth=request.provider_auth)
     endpoint = validate_endpoint(request.provider, request.provider_endpoint)
-    options = _validated_provider_options(request.provider, request.provider_options)
+    auth = getattr(provider, "auth_method", None)
+    options = _validated_provider_options(request.provider, request.provider_options, auth)
     try:
         return _store.create_project(**{**request.model_dump(), "workspace": workspace, "mcp_servers": servers,
-                                        "provider_endpoint": endpoint, "provider_options": options})
+                                        "provider_endpoint": endpoint, "provider_options": options,
+                                        "provider_auth": auth})
     except StorageError as exc:
         raise _storage_failure(exc) from exc
 
@@ -695,12 +889,20 @@ def update_project(project_id: str, request: ProjectUpdateRequest):
         _provider_or_422(provider_id, endpoint)
         if changes.get("provider_endpoint") is not None:
             changes["provider_endpoint"] = validate_endpoint(provider_id, endpoint) or ""
-    if changes.get("provider") is not None or changes.get("provider_options") is not None:
-        # Parameters must fit the resulting provider; switching providers requires fitting parameters.
+    if any(changes.get(key) is not None for key in ("provider", "provider_options", "provider_auth")):
+        # Parameters must fit the resulting provider and authentication method; switching requires fitting ones.
+        provider_id = changes.get("provider") or existing["provider"]
+        auth = changes.get("provider_auth")
+        if auth is None and provider_id == existing["provider"]:
+            auth = existing.get("provider_auth")
+        try:
+            auth = validate_auth(provider_id, auth or None)
+        except ProviderError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        changes["provider_auth"] = auth or ""
         options = changes["provider_options"] if changes.get("provider_options") is not None \
             else existing.get("provider_options") or {}
-        changes["provider_options"] = _validated_provider_options(changes.get("provider") or existing["provider"],
-                                                                  options)
+        changes["provider_options"] = _validated_provider_options(provider_id, options, auth)
     try:
         project = _store.update_project(project_id, **changes)
     except StorageError as exc:
@@ -1193,11 +1395,15 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
     # Never silently use another provider or model if the configured one is unavailable.
     provider_id = (project.get("provider") if project else None) or DEFAULT_PROVIDER
     provider_endpoint = project.get("provider_endpoint") if project else None
-    provider = _provider_or_422(provider_id, provider_endpoint, credential=True)
+    provider_auth = project.get("provider_auth") if project else None
+    provider = _provider_or_422(provider_id, provider_endpoint, auth=provider_auth, credential=True)
+    # Recorded with the run (L09): recovery uses it, never the project's later choice.
+    provider_auth = getattr(provider, "auth_method", None)
+    provider_account = _chatgpt_account() if provider_auth == "chatgpt" else None
     # Record the actually resolved endpoint, so recovery is independent of later changes to the
     # project endpoint or the global default (Ollama: REAPER_OLLAMA_URL).
     provider_endpoint = provider.base_url
-    available = _installed_models(provider_id, provider_endpoint)
+    available = _run_models(provider_id, provider_endpoint, provider_auth)
     default = "qwen3.6:35b"
     model = project["model"] if project else request.model or default
     if model not in available:
@@ -1226,7 +1432,7 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
             durable_memory = _store.relevant_memory(str(root), project_id=request.project_id)
             entry = {"run_id": run_id, "conversation_id": conversation["id"], "project_id": request.project_id,
                      "workspace": str(root), "provider": provider_id, "provider_endpoint": provider_endpoint,
-                     "model": model, "model_options": model_options,
+                     "provider_auth": provider_auth, "provider_account": provider_account, "model": model, "model_options": model_options,
                      "project_system_prompt": project_system_prompt, "task": request.task, "timeout": request.timeout,
                      "status": "running",
                      "started_at": _utc(), "finished_at": None, "exit_code": None, "result": None,
@@ -1250,7 +1456,8 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
                "--task", engine_task, "--timeout", str(request.timeout)]
         try:
             with log_path.open("wb") as output:
-                env = _engine_environment(provider_id, provider_endpoint, model, model_options)
+                env = _engine_environment(provider_id, provider_endpoint, model, model_options, provider_auth,
+                                          provider_account)
                 env["REAPER_PROJECT_SYSTEM_PROMPT"] = project_system_prompt
                 env["REAPER_API_RUN_ID"] = run_id
                 env.update(_task_mode_environment(request.task, request.project_id, queue_task))
@@ -1347,8 +1554,11 @@ def resume_run(run_id: str):
     root = _validate_workspace(entry["workspace"])
     # Recovery uses the run's recorded provider configuration, never the project's current one.
     provider_id = entry.get("provider") or DEFAULT_PROVIDER
-    provider = _provider_or_422(provider_id, entry.get("provider_endpoint"), credential=True)
-    if entry["model"] not in _installed_models(provider_id, entry.get("provider_endpoint")):
+    # Historical OpenAI runs without a recorded method used an API key (persistence normalizes it).
+    provider_auth = entry.get("provider_auth")
+    provider = _provider_or_422(provider_id, entry.get("provider_endpoint"), auth=provider_auth, credential=True,
+                                account=entry.get("provider_account"))
+    if entry["model"] not in _run_models(provider_id, entry.get("provider_endpoint"), provider_auth):
         raise HTTPException(status_code=422, detail=f"Model not installed: {entry['model']}")
     model_options = provider.model_options(entry.get("model_options"))
     try:
@@ -1364,7 +1574,8 @@ def resume_run(run_id: str):
         try:
             _store.resume_run(run_id)
             with log_path.open("wb") as output:
-                env = _engine_environment(provider_id, entry.get("provider_endpoint"), entry["model"], model_options)
+                env = _engine_environment(provider_id, entry.get("provider_endpoint"), entry["model"], model_options,
+                                          provider_auth, entry.get("provider_account"))
                 env["REAPER_PROJECT_SYSTEM_PROMPT"] = entry.get("project_system_prompt") or ""
                 env.update(_task_mode_environment(entry["task"], entry.get("project_id"),
                                                   _store.task_for_run(run_id)))

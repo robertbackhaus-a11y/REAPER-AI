@@ -16,7 +16,9 @@ use its own entries without touching the user's keys.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
+import uuid
 
 STORE_NAME = "Windows Credential Manager"
 # CRED_MAX_CREDENTIAL_BLOB_SIZE is 5 * 512 bytes; keys are stored as UTF-16-LE.
@@ -121,3 +123,118 @@ def delete(name: str) -> bool:
     if ctypes.get_last_error() == _ERROR_NOT_FOUND:
         return False
     raise _failure("delete")
+
+
+# --- Larger secrets (L09: the ChatGPT OAuth token set) ----------------------------------------
+# One credential blob holds at most 2,560 bytes, less than an OAuth token set. A bundle is stored
+# as UTF-8 parts under a fresh generation, ``<name>/<generation>/<index>``, and the header entry
+# ``<name>`` ("<generation> <count> <sha256>") is written last in one CredWrite. Readers follow the
+# header and verify the checksum, so a refresh or rotation that rewrites the bundle never exposes a
+# mix of old and new parts; parts of the previous generation are removed after the switch.
+_BLOB_BYTES = 2_560
+_MAX_PARTS = 16
+
+
+def _read_raw(target_name: str) -> bytes | None:
+    pointer = ctypes.POINTER(_CREDENTIAL)()
+    if not _advapi32.CredReadW(target_name, _CRED_TYPE_GENERIC, 0, ctypes.byref(pointer)):
+        if ctypes.get_last_error() == _ERROR_NOT_FOUND:
+            return None
+        raise _failure("read")
+    try:
+        credential = pointer.contents
+        return ctypes.string_at(credential.CredentialBlob, credential.CredentialBlobSize)
+    finally:
+        _advapi32.CredFree(pointer)
+
+
+def _write_raw(target_name: str, user: str, blob: bytes) -> None:
+    buffer = (ctypes.c_ubyte * max(1, len(blob))).from_buffer_copy(blob or b"\0")
+    credential = _CREDENTIAL()
+    credential.Type = _CRED_TYPE_GENERIC
+    credential.TargetName = target_name
+    credential.Comment = "REAPER-AI OAuth credentials"
+    credential.CredentialBlobSize = len(blob)
+    credential.CredentialBlob = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte))
+    credential.Persist = _CRED_PERSIST_LOCAL_MACHINE
+    credential.UserName = user
+    try:
+        if not _advapi32.CredWriteW(ctypes.byref(credential), 0):
+            raise _failure("write")
+    finally:
+        ctypes.memset(buffer, 0, max(1, len(blob)))
+
+
+def _delete_raw(target_name: str) -> bool:
+    if _advapi32.CredDeleteW(target_name, _CRED_TYPE_GENERIC, 0):
+        return True
+    if ctypes.get_last_error() == _ERROR_NOT_FOUND:
+        return False
+    raise _failure("delete")
+
+
+def _header(name: str) -> tuple[str, int, str] | None:
+    raw = _read_raw(target(name))
+    try:
+        generation, count, digest = raw.decode("ascii").split(" ") if raw else ("", "0", "")
+        count = int(count)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not generation.isalnum() or not 1 <= count <= _MAX_PARTS or len(digest) != 64:
+        return None
+    return generation, count, digest
+
+
+def _part(name: str, generation: str, index: int) -> str:
+    return f"{target(name)}/{generation}/{index}"
+
+
+def read_bundle(name: str) -> str | None:
+    """Return a bundle written by ``write_bundle``; None when absent or not consistently readable."""
+    if not available():
+        return None
+    for _ in range(3):
+        header = _header(name)
+        if header is None:
+            return None
+        generation, count, digest = header
+        parts = [_read_raw(_part(name, generation, index)) for index in range(1, count + 1)]
+        if all(part is not None for part in parts):
+            data = b"".join(parts)
+            if hashlib.sha256(data).hexdigest() == digest:
+                try:
+                    return data.decode("utf-8")
+                except UnicodeDecodeError:
+                    return None
+        # A writer switched generations meanwhile: follow the new header.
+    return None
+
+
+def write_bundle(name: str, secret: str) -> None:
+    """Create or replace a bundle of up to about 40 KB for the current user on this machine."""
+    if not available():
+        raise _unavailable()
+    data = secret.encode("utf-8")
+    chunks = [data[index:index + _BLOB_BYTES] for index in range(0, max(1, len(data)), _BLOB_BYTES)]
+    if len(chunks) > _MAX_PARTS:
+        raise CredentialStoreError("Credential bundle is too large for the credential store")
+    previous = _header(name)
+    generation = uuid.uuid4().hex[:12]
+    for index, chunk in enumerate(chunks, 1):
+        _write_raw(_part(name, generation, index), name, chunk)
+    _write_raw(target(name), name, f"{generation} {len(chunks)} {hashlib.sha256(data).hexdigest()}".encode("ascii"))
+    if previous is not None:
+        for index in range(1, previous[1] + 1):
+            _delete_raw(_part(name, previous[0], index))
+
+
+def delete_bundle(name: str) -> bool:
+    """Remove the header and every part of the current bundle; False when there was none."""
+    if not available():
+        raise _unavailable()
+    header = _header(name)
+    found = _delete_raw(target(name))
+    if header is not None:
+        for index in range(1, header[1] + 1):
+            _delete_raw(_part(name, header[0], index))
+    return found

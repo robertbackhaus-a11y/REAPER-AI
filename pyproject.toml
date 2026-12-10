@@ -14,6 +14,8 @@ dependencies = [
     "fastapi>=0.115,<1",
     "uvicorn>=0.30,<1",
     "mcp>=2,<3",
+    # L09: ID-token validation for Sign in with ChatGPT (RS256 via JWKS), as in OpenAI's Python example.
+    "PyJWT[crypto]>=2.10,<3",
 ]
 
 [tool.hatch.build.targets.wheel]
