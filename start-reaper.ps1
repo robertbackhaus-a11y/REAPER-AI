@@ -2,9 +2,16 @@
 .SYNOPSIS
     Startet REAPER-AI (uvicorn) aus dem Ordner, in dem dieses Skript liegt.
 
+.DESCRIPTION
+    Ollama is optional: if it is not reachable, REAPER-AI still starts (for projects that use
+    OpenAI or Anthropic) and only prints a warning. The Ollama endpoint used by runs is, in this
+    order: a project's own endpoint, the endpoint saved under Settings > Model providers, then
+    REAPER_OLLAMA_URL (set by -OllamaUrl), then http://127.0.0.1:11434.
+
 .EXAMPLE
     .\start-reaper.ps1
     .\start-reaper.ps1 -Model "qwen3.8-q5:latest" -Port 8080 -NoBrowser
+    .\start-reaper.ps1 -OllamaUrl "http://gpu-box:11434"
 #>
 [CmdletBinding()]
 param(
@@ -40,17 +47,19 @@ if ($LASTEXITCODE -ne 0) {
     Fail "uvicorn oder reaper_ai fehlt in .venv. Installieren mit:`n  .\.venv\Scripts\python.exe -m pip install -e ."
 }
 
-# 2) Ollama pruefen
+# 2) Ollama pruefen (optional: ohne Ollama startet REAPER-AI fuer Cloud-Provider trotzdem)
 $ollamaBase = $OllamaUrl.TrimEnd("/")
 Write-Host "  Ollama : $ollamaBase"
 try {
     $tags = Invoke-RestMethod -Uri "$ollamaBase/api/tags" -TimeoutSec 5
+    $names = @($tags.models | ForEach-Object { $_.name })
+    if ($names -notcontains $Model) {
+        Write-Host "  WARNUNG: Modell '$Model' ist in Ollama nicht installiert (ollama pull $Model)." -ForegroundColor Yellow
+    }
 } catch {
-    Fail "Ollama ist unter $ollamaBase nicht erreichbar. Bitte Ollama starten (z. B. 'ollama serve' oder die Ollama-App)."
-}
-$names = @($tags.models | ForEach-Object { $_.name })
-if ($names -notcontains $Model) {
-    Write-Host "  WARNUNG: Modell '$Model' ist in Ollama nicht installiert (ollama pull $Model)." -ForegroundColor Yellow
+    Write-Host "  HINWEIS: Ollama ist unter $ollamaBase nicht erreichbar. REAPER-AI startet trotzdem;" -ForegroundColor Yellow
+    Write-Host "           Projekte mit OpenAI oder Anthropic sind nutzbar, Ollama-Projekte erst nach 'ollama serve'." -ForegroundColor Yellow
+    Write-Host "           (Ein unter Einstellungen > Modell-Provider gespeicherter Endpoint hat Vorrang.)" -ForegroundColor Yellow
 }
 
 # 3) Port pruefen
@@ -61,7 +70,11 @@ if ($inUse) {
 
 # 4) Umgebung setzen
 $env:REAPER_MODEL = $Model
-$env:REAPER_OLLAMA_URL = $ollamaBase
+# Only an explicit -OllamaUrl (or an existing REAPER_OLLAMA_URL) becomes the environment default,
+# so an endpoint saved in the GUI is not shadowed by the built-in default.
+if ($PSBoundParameters.ContainsKey("OllamaUrl") -or $env:REAPER_OLLAMA_URL) {
+    $env:REAPER_OLLAMA_URL = $ollamaBase
+}
 $url = "http://${ListenHost}:$Port/"
 Write-Host "  Modell : $Model"
 Write-Host "  URL    : $url"

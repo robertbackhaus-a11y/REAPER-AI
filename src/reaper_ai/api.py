@@ -10,26 +10,122 @@ import subprocess
 import sys
 import tempfile
 import threading
+import ipaddress
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from reaper_ai import __version__, mcp_client, tools
+from reaper_ai import __version__, credential_store, mcp_client, tools
 from reaper_ai.persistence import StorageError, Store
-from reaper_ai.providers import (DEFAULT_PROVIDER, ProviderError, credential_environment, get_provider,
+from reaper_ai.providers import (DEFAULT_PROVIDER, PROVIDER_IDS, ProviderError, credential_environment,
+                                 credential_status, enable_credential_store, get_provider, provider_class,
                                  take_credentials, validate_endpoint)
 from reaper_ai.repository_index import RepositoryIndexError, refresh_project_index
 
 # Provider credentials leave the API's environment before any child process starts; only a
 # run whose provider needs one passes it on to its supervisor and engine (_engine_environment).
 take_credentials()
+# Keys saved through the GUI live in the OS credential store; only this process reads them.
+enable_credential_store()
 
-app = FastAPI(title="REAPER-AI", version=__version__)
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _allowed_host(hostname: str) -> bool:
+    """localhost, an IP literal, or a name listed in REAPER_ALLOWED_HOSTS (comma-separated)."""
+    if hostname == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        names = os.environ.get("REAPER_ALLOWED_HOSTS", "")
+        return hostname in {name.strip().lower() for name in names.split(",") if name.strip()}
+
+
+def _valid_host_header(value: bytes) -> bool:
+    """One plain ``host[:port]`` naming an allowed host; anything unusual is rejected."""
+    try:
+        host = value.decode("ascii").lower()
+        parts = urlsplit(f"//{host}")
+        hostname, _ = parts.hostname, parts.port  # .port raises ValueError for a bad port
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return bool(hostname) and parts.netloc == host and not any(c in host for c in "@ \t,") \
+        and _allowed_host(hostname)
+
+
+class _HostGuard:
+    """ASGI middleware: answer only requests whose Host names this machine (DNS-rebinding guard).
+
+    Covers every HTTP and WebSocket request, whatever its method, Origin, or Sec-Fetch-Site:
+    API routes, SSE streams, the page, and static files. A DNS-rebinding page reaches the API
+    under its own domain name, which is neither localhost, an IP literal, nor allow-listed.
+    This is no authentication: REAPER-AI must not be exposed unprotected in a LAN or the Internet.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            hosts = [value for name, value in scope["headers"] if name == b"host"]
+            if len(hosts) != 1 or not _valid_host_header(hosts[0]):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                body = b'{"detail":"Invalid or not allowed Host header (use localhost, an IP address, or REAPER_ALLOWED_HOSTS)"}'
+                await send({"type": "http.response.start", "status": 400,
+                            "headers": [(b"content-type", b"application/json"),
+                                        (b"content-length", str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
+def _request_guard(request: Request) -> None:
+    """Reject state-changing requests that a browser sends on behalf of another site.
+
+    Applies to every endpoint except GET, HEAD, and OPTIONS. A request without ``Origin`` and
+    ``Sec-Fetch-Site`` does not come from a browser (PowerShell, curl, scripts) and passes
+    unchanged: cross-site requests and DNS rebinding both need a browser, and browsers send
+    ``Origin`` on every non-GET request. A browser request must come from REAPER-AI's own page:
+    ``Sec-Fetch-Site`` same-origin if sent, ``Origin`` equal to the Host, the custom
+    ``X-Reaper-Request`` header (a cross-site page cannot send it without a CORS preflight, and
+    no CORS is configured), and a Host that is localhost, an IP literal, or allow-listed, which a
+    DNS-rebinding page cannot fake.
+    """
+    if request.method in _SAFE_METHODS:
+        return
+    origin = request.headers.get("origin")
+    site = request.headers.get("sec-fetch-site")
+    if origin is None and site is None:
+        return
+    if site not in (None, "same-origin"):
+        raise HTTPException(status_code=403, detail="Cross-site request rejected")
+    host = request.headers.get("host", "").lower()
+    try:
+        hostname = (urlsplit(f"//{host}").hostname or "").lower()
+        same_origin = origin is None or urlsplit(origin).netloc.lower() == host
+    except ValueError:
+        hostname, same_origin = "", False
+    if not same_origin:
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected")
+    if not _allowed_host(hostname):
+        raise HTTPException(status_code=403, detail="Browser changes require a localhost or IP address URL "
+                                                    "(or a host name listed in REAPER_ALLOWED_HOSTS)")
+    if request.headers.get("x-reaper-request") != "1":
+        raise HTTPException(status_code=403, detail="Missing X-Reaper-Request header")
+
+
+app = FastAPI(title="REAPER-AI", version=__version__, dependencies=[Depends(_request_guard)])
+app.add_middleware(_HostGuard)
 _lock = threading.Lock()
 _runs: dict[str, dict] = {}
 _active: str | None = None
@@ -229,10 +325,22 @@ def health():
             "storage_error": _startup_storage_error}
 
 
-def _provider_or_422(provider_id: str, endpoint: str | None = None, *, credential: bool = False):
-    """Resolve a configured provider; unknown IDs, bad endpoints and missing credentials fail explicitly."""
+def _global_endpoint(provider_id: str) -> str | None:
+    """The endpoint saved under Settings > Model providers (only Ollama's is editable)."""
     try:
-        provider = get_provider(provider_id, endpoint)
+        return _store.provider_endpoints().get(provider_id)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+
+
+def _provider_or_422(provider_id: str, endpoint: str | None = None, *, credential: bool = False):
+    """Resolve a configured provider; unknown IDs, bad endpoints and missing credentials fail explicitly.
+
+    Endpoint order: the given (project or run) endpoint, the global provider setting, then the
+    provider's own default (Ollama: ``REAPER_OLLAMA_URL``, then http://127.0.0.1:11434).
+    """
+    try:
+        provider = get_provider(provider_id, endpoint or _global_endpoint(provider_id))
         if credential:
             credential_environment(provider_id)
     except ProviderError as exc:
@@ -269,16 +377,135 @@ def _engine_environment(provider_id: str, endpoint: str | None, model: str, mode
 
 
 @app.get("/models")
-def get_models(provider: str | None = None, project_id: str | None = None):
-    """Models of the default provider (unchanged), of ``provider``, or of a project's configuration."""
-    endpoint = None
+def get_models(provider: str | None = None, project_id: str | None = None, endpoint: str | None = None):
+    """Models of the default provider, of ``provider`` (optionally at an unsaved ``endpoint``), or of a project.
+
+    Listing models never generates anything. Anthropic also reports per-model limits and the
+    thinking types and effort levels each model supports (``capabilities``).
+    """
     if project_id:
+        if endpoint:
+            raise HTTPException(status_code=422, detail="endpoint cannot be combined with project_id")
         project = _project_or_404(project_id)
         if provider is not None and provider != project["provider"]:
             raise HTTPException(status_code=422, detail="provider does not match the project's provider")
         provider, endpoint = project["provider"], project.get("provider_endpoint")
     provider = provider or DEFAULT_PROVIDER
-    return {"provider": provider, "models": _installed_models(provider, endpoint)}
+    resolved = _provider_or_422(provider, endpoint)
+    try:
+        models = resolved.list_models()
+    except ProviderError as exc:
+        status = 422 if exc.kind == "configuration" else 503
+        raise HTTPException(status_code=status, detail=f"{resolved.label} models unavailable: {exc}") from exc
+    return {"provider": provider, "endpoint": resolved.base_url, "models": models,
+            "capabilities": getattr(resolved, "capabilities", {})}
+
+
+# --- Global provider settings and API keys (L05) -------------------------------------------------
+
+def _provider_class_or_404(provider_id: str) -> type:
+    try:
+        return provider_class(provider_id)
+    except ProviderError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _provider_info(provider_id: str) -> dict:
+    """Configuration and credential status of one provider; never a key."""
+    cls = provider_class(provider_id)
+    saved = _global_endpoint(provider_id)
+    if provider_id == DEFAULT_PROVIDER:
+        environment = os.environ.get("REAPER_OLLAMA_URL", "").strip()
+        source = "settings" if saved else "environment" if environment else "default"
+        endpoint = get_provider(provider_id, saved).base_url
+    else:
+        source, endpoint = "official", cls.official_endpoint
+    info = {"provider": provider_id, "label": cls.label, "location": cls.location, "endpoint": endpoint,
+            "endpoint_source": source, "endpoint_editable": provider_id == DEFAULT_PROVIDER, "auth": cls.auth}
+    if cls.credential_env:
+        info["credential"] = credential_status(cls.credential_env)
+    # The parameter values the provider validates (L07), so the GUI offers exactly these.
+    info["parameters"] = {key: list(getattr(cls, attr)) for key, attr in (
+        ("reasoning_effort", "reasoning_efforts"), ("effort", "efforts"), ("thinking", "thinking_types"),
+        ("thinking_display", "thinking_displays")) if hasattr(cls, attr)}
+    info["defaults"] = dict(cls.default_options)
+    return info
+
+
+@app.get("/providers")
+def list_providers():
+    """Global provider configuration for the settings dialog: endpoints and credential status only."""
+    return {"providers": [_provider_info(provider_id) for provider_id in PROVIDER_IDS],
+            "credential_store": {"available": credential_store.available(), "name": credential_store.STORE_NAME},
+            "credential_priority": ["credential_store", "environment"],
+            "endpoint_priority": ["project", "settings", "environment", "default"]}
+
+
+class ProviderSettingsRequest(BaseModel):
+    # "" returns to the default (Ollama: REAPER_OLLAMA_URL, then http://127.0.0.1:11434).
+    endpoint: str = Field(max_length=2_000)
+
+
+@app.put("/providers/{provider_id}/settings")
+def update_provider_settings(provider_id: str, request: ProviderSettingsRequest):
+    """Set the global default endpoint; projects with their own endpoint and recorded runs are unaffected."""
+    _provider_class_or_404(provider_id)
+    if provider_id != DEFAULT_PROVIDER:
+        raise HTTPException(status_code=422, detail="Cloud providers use their official endpoint; it cannot be changed")
+    try:
+        endpoint = validate_endpoint(provider_id, request.endpoint)
+        _store.set_provider_endpoint(provider_id, endpoint)
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    return _provider_info(provider_id)
+
+
+def _credential_name(provider_id: str) -> str:
+    cls = _provider_class_or_404(provider_id)
+    name = cls.credential_env
+    if not name:
+        raise HTTPException(status_code=422, detail=f"{cls.label} needs no credential")
+    if not credential_store.available():
+        raise HTTPException(status_code=409, detail=f"No operating-system credential store on this platform; set {name}")
+    return name
+
+
+@app.put("/providers/{provider_id}/credential")
+async def save_provider_credential(provider_id: str, request: Request):
+    """Save or replace an API key in the OS credential store. The key is never returned or logged.
+
+    The body is parsed here instead of by a model, so a validation error cannot echo the key.
+    New runs, model lists, and recoveries read it at their start; running runs keep their key.
+    """
+    name = _credential_name(provider_id)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    key = body.get("api_key") if isinstance(body, dict) else None
+    if not isinstance(key, str) or not key.strip():
+        raise HTTPException(status_code=422, detail="api_key must be a non-empty string")
+    key = key.strip()
+    if len(key) > credential_store.MAX_SECRET_CHARS or any(ch.isspace() or not ch.isprintable() for ch in key):
+        raise HTTPException(status_code=422, detail="api_key must be at most 1000 printable characters without spaces")
+    try:
+        credential_store.write(name, key)
+    except credential_store.CredentialStoreError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _provider_info(provider_id)
+
+
+@app.delete("/providers/{provider_id}/credential")
+def delete_provider_credential(provider_id: str):
+    """Remove the saved key; an environment variable, if set, becomes the source for new runs."""
+    name = _credential_name(provider_id)
+    try:
+        credential_store.delete(name)
+    except credential_store.CredentialStoreError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _provider_info(provider_id)
 
 
 def _validated_provider_options(provider_id: str, options: dict) -> dict:
@@ -311,6 +538,8 @@ class ProjectCreateRequest(BaseModel):
     # Provider-specific model parameters (OpenAI: max_output_tokens, reasoning_effort, temperature, top_p;
     # Anthropic: max_tokens, effort, thinking, thinking_display).
     provider_options: dict[str, Any] = Field(default_factory=dict)
+    # Default run time budget for runs and tasks started from the GUI.
+    run_timeout_seconds: int = Field(default=660, ge=1, le=3600)
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -328,6 +557,7 @@ class ProjectUpdateRequest(BaseModel):
     # "" returns to the provider's default endpoint.
     provider_endpoint: str | None = Field(default=None, max_length=2_000)
     provider_options: dict[str, Any] | None = None
+    run_timeout_seconds: int | None = Field(default=None, ge=1, le=3600)
 
 
 class EditorFileRequest(BaseModel):

@@ -236,13 +236,22 @@ class AnthropicProviderTests(unittest.TestCase):
             page = {"data": [{"type": "model", "id": "claude-b", "display_name": "B"}], "has_more": False,
                     "first_id": "claude-b", "last_id": "claude-b"}
             if "after_id" not in request.url.params:
-                page = {"data": [{"type": "model", "id": "claude-a", "display_name": "A"}], "has_more": True,
+                page = {"data": [{"type": "model", "id": "claude-a", "display_name": "A", "max_tokens": 128000,
+                                  "capabilities": {"thinking": {"supported": True, "types": {
+                                      "enabled": {"supported": False}, "adaptive": {"supported": True}}},
+                                      "effort": {"supported": True, "low": {"supported": True},
+                                                 "max": {"supported": False}}}}], "has_more": True,
                         "first_id": "claude-a", "last_id": "claude-a"}
             return httpx.Response(200, json=page)
 
         with anthropic_api(handler, []):
-            self.assertEqual(api.get_models(project_id=project["project_id"]),
-                             {"provider": "anthropic", "models": ["claude-a", "claude-b"]})
+            # L05: reported limits and explicit thinking/effort support reach the GUI; absent means unknown.
+            self.assertEqual(api.get_models(project_id=project["project_id"]), {
+                "provider": "anthropic", "endpoint": "https://api.anthropic.com/v1", "models": ["claude-a", "claude-b"],
+                "capabilities": {"claude-a": {"thinking": {"adaptive": True}, "effort": {"low": True, "max": False},
+                                              "max_tokens": 128000, "thinking_supported": True,
+                                              "effort_supported": True},
+                                 "claude-b": {"thinking": {}, "effort": {}}}})
         self.assertEqual(listed, ["https://api.anthropic.com/v1/models?limit=1000",
                                   "https://api.anthropic.com/v1/models?limit=1000&after_id=claude-a"])
         with patch.dict(providers._credentials, {}, clear=True), self.assertRaises(api.HTTPException) as missing:

@@ -212,7 +212,8 @@ class OpenAIProviderTests(unittest.TestCase):
 
         with openai_api(handler, []):
             self.assertEqual(api.get_models(project_id=project["project_id"]),
-                             {"provider": "openai", "models": ["gpt-a", "gpt-b"]})
+                             {"provider": "openai", "endpoint": "https://api.openai.com/v1",
+                              "models": ["gpt-a", "gpt-b"], "capabilities": {}})
             self.assertEqual(api.get_models(provider="openai")["models"], ["gpt-a", "gpt-b"])
         self.assertEqual(listed, ["https://api.openai.com/v1/models"] * 2)
         with patch.dict(providers._credentials, {}, clear=True), self.assertRaises(api.HTTPException) as missing:

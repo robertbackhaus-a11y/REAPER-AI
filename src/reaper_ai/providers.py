@@ -8,12 +8,15 @@ protocol and maps transport and protocol failures onto ``ProviderError``.
 Ollama is the default provider; OpenAI (Responses API) and Anthropic (Messages API) are
 selected explicitly.
 
-Provider credentials are read from the official environment variables only
-(``CREDENTIAL_ENV_VARS``). ``take_credentials()`` moves them out of the process
-environment of the API and the engine, so shell, Git, MCP and other child
-processes do not inherit them; only the provider that a run uses receives its
-own credential (``credential_environment()``). This prevents unintended
-inheritance, not access by tools that run with the user's rights.
+Provider credentials come from two sources (L05): a key the user saved through the GUI in the
+operating system's credential store (``credential_store``; Windows Credential Manager), which
+takes precedence, and the official environment variables (``CREDENTIAL_ENV_VARS``) as fallback.
+Only the API process reads the store (``enable_credential_store()``), at every use, so a saved
+or removed key applies to the next run, model list, or recovery without a restart.
+``take_credentials()`` moves the variables out of the process environment of the API and the
+engine, so shell, Git, MCP and other child processes do not inherit them; only the provider that
+a run uses receives its own credential (``credential_environment()``), resolved once at run start.
+This prevents unintended inheritance, not access by tools that run with the user's rights.
 """
 
 import json
@@ -26,12 +29,15 @@ from typing import Any
 import httpx
 
 from reaper_ai import __version__ as _version
+from reaper_ai import credential_store
 
 DEFAULT_PROVIDER = "ollama"
 MAX_REPLY_CHARS = 80_000
 # Official API-key variables of the cloud providers (OpenAI: L03; Anthropic: L04).
 CREDENTIAL_ENV_VARS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 _credentials: dict[str, str] = {}
+# Only the API process reads the OS credential store; the engine gets its one key from the API.
+_store_enabled = False
 _REDACTED = "[REDACTED]"
 _SECRET_PATTERNS = (
     re.compile(r"(?i)\b(authorization|proxy-authorization|x-api-key|api[-_]?key)(\s*[:=]\s*)(bearer\s+)?[^\s,;'\"]+"),
@@ -52,9 +58,40 @@ def take_credentials() -> None:
             _credentials[name] = value
 
 
-def credential(name: str) -> str | None:
-    """Return a provider credential taken from the environment, if configured."""
+def enable_credential_store() -> None:
+    """Let this process read keys saved in the OS credential store (the API, not the engine)."""
+    global _store_enabled
+    _store_enabled = credential_store.available()
+
+
+def _environment_credential(name: str) -> str | None:
     return _credentials.get(name) or os.environ.get(name) or None
+
+
+def _stored_credential(name: str) -> str | None:
+    if not _store_enabled:
+        return None
+    try:
+        return credential_store.read(name)
+    except credential_store.CredentialStoreError as exc:
+        raise ProviderError("credentials", "configuration", str(exc), disposition="fail") from exc
+
+
+def credential(name: str) -> str | None:
+    """The key a new run uses: the credential store first, then the environment variable."""
+    return _stored_credential(name) or _environment_credential(name)
+
+
+def credential_status(name: str) -> dict[str, Any]:
+    """Where a key is configured, never the key itself."""
+    try:
+        stored, store_error = _stored_credential(name) is not None, None
+    except ProviderError as exc:
+        stored, store_error = False, str(exc)
+    environment = _environment_credential(name) is not None
+    source = "credential_store" if stored else "environment" if environment else None
+    return {"env_var": name, "configured": source is not None, "source": source, "stored": stored,
+            "environment": environment, "store_error": store_error}
 
 
 def credential_environment(provider_id: str) -> dict[str, str]:
@@ -64,16 +101,25 @@ def credential_environment(provider_id: str) -> dict[str, str]:
         return {}
     value = credential(name)
     if value is None:
-        raise ProviderError(provider_id, "configuration", f"Credential not configured: set {name}")
+        raise ProviderError(provider_id, "configuration", missing_credential_message(name))
     return {name: value}
+
+
+def missing_credential_message(name: str) -> str:
+    where = "save an API key under Settings > Model providers or " if _store_enabled else ""
+    return f"Credential not configured: {where}set {name}"
 
 
 def redact(text: str) -> str:
     """Remove credential values, authorization headers and URL user information from text."""
     for name in CREDENTIAL_ENV_VARS:
-        value = credential(name)
-        if value and len(value) >= 8:
-            text = text.replace(value, _REDACTED)
+        try:
+            stored = credential_store.read(name) if _store_enabled else None
+        except credential_store.CredentialStoreError:
+            stored = None
+        for value in (stored, _environment_credential(name)):
+            if value and len(value) >= 8:
+                text = text.replace(value, _REDACTED)
     text = _SECRET_PATTERNS[0].sub(lambda m: m.group(1) + m.group(2) + _REDACTED, text)
     text = _SECRET_PATTERNS[1].sub("Bearer " + _REDACTED, text)
     return _SECRET_PATTERNS[2].sub(lambda m: m.group(1) + _REDACTED + "@", text)
@@ -201,6 +247,8 @@ class OllamaProvider:
 
     provider_id = "ollama"
     label = "Ollama"
+    location = "local"
+    auth = "none"
     # Environment variable holding the provider credential; Ollama needs none.
     credential_env: str | None = None
     thinking_source = "message.thinking"
@@ -314,6 +362,8 @@ class _CloudProvider:
 
     provider_id = ""
     label = ""
+    location = "cloud"
+    auth = "api_key"
     credential_env = ""
     official_endpoint = ""
 
@@ -327,8 +377,8 @@ class _CloudProvider:
     def _key(self) -> str:
         key = credential(self.credential_env)
         if key is None:
-            raise ProviderError(self.provider_id, "configuration",
-                                f"Credential not configured: set {self.credential_env}", disposition="fail")
+            raise ProviderError(self.provider_id, "configuration", missing_credential_message(self.credential_env),
+                                disposition="fail")
         return key
 
     def _headers(self) -> dict[str, str]:
@@ -652,8 +702,12 @@ class AnthropicProvider(_CloudProvider):
                              retry_after=_retry_after(response))
 
     def list_models(self, timeout: float = 10.0) -> list[str]:
-        """Model IDs the key can use (``GET /v1/models``, active and deprecated models, all pages)."""
+        """Model IDs the key can use (``GET /v1/models``, active and deprecated models, all pages).
+
+        The reported limits and thinking/effort capabilities are kept in ``capabilities`` for the GUI.
+        """
         ids: list[str] = []
+        self.capabilities: dict[str, dict[str, Any]] = {}
         params: dict[str, Any] = {"limit": 1000}
         for _ in range(20):
             payload = self._send("GET", "/models", timeout, "models request", params=params)
@@ -661,12 +715,39 @@ class AnthropicProvider(_CloudProvider):
             if not isinstance(data, list):
                 raise ProviderError(self.provider_id, "invalid_response",
                                     "Invalid Anthropic models response: no data list")
-            ids += [item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
+            for item in data:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    ids.append(item["id"])
+                    self.capabilities[item["id"]] = self._capabilities(item)
             last_id = payload.get("last_id")
             if payload.get("has_more") is not True or not isinstance(last_id, str) or not last_id:
                 break
             params = {"limit": 1000, "after_id": last_id}
         return sorted(set(ids), key=str.casefold)
+
+    @classmethod
+    def _capabilities(cls, model: dict) -> dict[str, Any]:
+        """The model's reported output limit and which thinking types and effort levels it supports.
+
+        Only explicit ``supported`` booleans are copied; an absent entry means unknown, not unsupported.
+        """
+        caps = model.get("capabilities") if isinstance(model.get("capabilities"), dict) else {}
+
+        def flags(node: Any, names: tuple[str, ...]) -> dict[str, bool]:
+            node = node if isinstance(node, dict) else {}
+            return {name: node[name]["supported"] for name in names
+                    if isinstance(node.get(name), dict) and isinstance(node[name].get("supported"), bool)}
+
+        thinking = caps.get("thinking") if isinstance(caps.get("thinking"), dict) else {}
+        result: dict[str, Any] = {"thinking": flags(thinking.get("types"), cls.thinking_types),
+                                  "effort": flags(caps.get("effort"), cls.efforts)}
+        for key in ("max_tokens", "max_input_tokens"):
+            if _token_count(model.get(key)):
+                result[key] = model[key]
+        for key, node in (("thinking_supported", thinking), ("effort_supported", caps.get("effort"))):
+            if isinstance(node, dict) and isinstance(node.get("supported"), bool):
+                result[key] = node["supported"]
+        return result
 
     @staticmethod
     def _usage(payload: dict) -> dict[str, int | None]:
@@ -753,6 +834,17 @@ class AnthropicProvider(_CloudProvider):
 
 _PROVIDERS = {OllamaProvider.provider_id: OllamaProvider, OpenAIProvider.provider_id: OpenAIProvider,
               AnthropicProvider.provider_id: AnthropicProvider}
+
+
+PROVIDER_IDS = tuple(_PROVIDERS)
+
+
+def provider_class(provider_id: str) -> type:
+    """The provider class for an ID, for its metadata (label, location, auth, credential_env)."""
+    factory = _PROVIDERS.get(provider_id)
+    if factory is None:
+        raise ProviderError(provider_id, "configuration", f"Unknown model provider: {provider_id}")
+    return factory
 
 
 def get_provider(provider_id: str = DEFAULT_PROVIDER,

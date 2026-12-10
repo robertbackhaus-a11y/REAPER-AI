@@ -19,4 +19,6 @@ if "reaper_ai.api" in sys.modules:
 DATA_DIR = tempfile.mkdtemp(prefix="reaper-ai-tests-")
 os.environ["REAPER_DATA_DIR"] = DATA_DIR
 os.environ.pop("REAPER_MCP_CONFIG", None)
+# Credential Manager entries of the suite get their own target prefix, never the user's keys.
+os.environ["REAPER_CREDENTIAL_TARGET"] = f"REAPER-AI-tests-{os.path.basename(DATA_DIR)}"
 atexit.register(shutil.rmtree, DATA_DIR, ignore_errors=True)

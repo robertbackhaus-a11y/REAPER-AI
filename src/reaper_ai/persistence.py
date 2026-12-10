@@ -233,6 +233,12 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS project_tasks_order
                 ON project_tasks(project_id, position);
+            -- Global provider settings (L05): the default endpoint per provider. Never credentials.
+            CREATE TABLE IF NOT EXISTS provider_settings (
+                provider TEXT PRIMARY KEY,
+                endpoint TEXT,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         Store._add_column(connection, "conversations", "project_id", "TEXT")
@@ -254,6 +260,8 @@ class Store:
         # Provider-specific model parameters (L03, e.g. OpenAI max_output_tokens); Ollama keeps
         # its decision options in the columns temperature, top_p, top_k, num_ctx.
         Store._add_column(connection, "projects", "provider_options_json", "TEXT NOT NULL DEFAULT '{}'")
+        # Default run time budget of the project (L05); each run still records its own timeout.
+        Store._add_column(connection, "projects", "run_timeout_seconds", "INTEGER NOT NULL DEFAULT 660")
         connection.execute("CREATE INDEX IF NOT EXISTS conversations_project_updated ON conversations(project_id, updated_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS runs_project_started ON runs(project_id, started_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS durable_memory_project_created ON durable_memory(project_id, created_at DESC)")
@@ -346,7 +354,7 @@ class Store:
                        num_ctx: int = _DEFAULT_MODEL_OPTIONS["num_ctx"],
                        mcp_servers: list[str] | None = None, kind: str = "coding",
                        provider: str = "ollama", provider_endpoint: str | None = None,
-                       provider_options: dict | None = None) -> dict:
+                       provider_options: dict | None = None, run_timeout_seconds: int = 660) -> dict:
         if kind not in PROJECT_KINDS:
             raise StorageError(f"Unsupported project kind: {kind}")
         if kind == "coding" and not workspace:
@@ -358,12 +366,12 @@ class Store:
                    "num_ctx": num_ctx, "mcp_servers_json": self._json(list(mcp_servers or [])),
                    "provider": provider, "provider_endpoint": provider_endpoint or None,
                    "provider_options_json": self._json(dict(provider_options or {})),
-                   "created_at": now, "updated_at": now}
+                   "run_timeout_seconds": run_timeout_seconds, "created_at": now, "updated_at": now}
         try:
             with self._connect() as connection:
                 connection.execute(
-                    "INSERT INTO projects(project_id, name, workspace, kind, description, system_prompt, model, temperature, top_p, top_k, num_ctx, mcp_servers_json, provider, provider_endpoint, provider_options_json, created_at, updated_at) "
-                    "VALUES(:project_id, :name, :workspace, :kind, :description, :system_prompt, :model, :temperature, :top_p, :top_k, :num_ctx, :mcp_servers_json, :provider, :provider_endpoint, :provider_options_json, :created_at, :updated_at)",
+                    "INSERT INTO projects(project_id, name, workspace, kind, description, system_prompt, model, temperature, top_p, top_k, num_ctx, mcp_servers_json, provider, provider_endpoint, provider_options_json, run_timeout_seconds, created_at, updated_at) "
+                    "VALUES(:project_id, :name, :workspace, :kind, :description, :system_prompt, :model, :temperature, :top_p, :top_k, :num_ctx, :mcp_servers_json, :provider, :provider_endpoint, :provider_options_json, :run_timeout_seconds, :created_at, :updated_at)",
                     project,
                 )
         except sqlite3.Error as exc:
@@ -398,7 +406,7 @@ class Store:
     def update_project(self, project_id: str, **changes: Any) -> dict | None:
         fields = {key: value for key, value in changes.items() if key in {
             "name", "workspace", "description", "system_prompt", "model", "temperature", "top_p", "top_k", "num_ctx",
-            "provider"
+            "provider", "run_timeout_seconds"
         } and value is not None}
         if changes.get("provider_endpoint") is not None:
             # An empty endpoint returns to the provider default.
@@ -421,6 +429,29 @@ class Store:
         except sqlite3.Error as exc:
             raise StorageError(f"Could not update project: {exc}") from exc
         return self._project(row)
+
+    def provider_endpoints(self) -> dict[str, str]:
+        """Globally configured default endpoints by provider (L05)."""
+        try:
+            with self._connect() as connection:
+                rows = connection.execute("SELECT provider, endpoint FROM provider_settings").fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not load provider settings: {exc}") from exc
+        return {row["provider"]: row["endpoint"] for row in rows if row["endpoint"]}
+
+    def set_provider_endpoint(self, provider: str, endpoint: str | None) -> None:
+        """Set or (with None) clear a provider's global default endpoint."""
+        try:
+            with self._connect() as connection:
+                if endpoint:
+                    connection.execute(
+                        "INSERT INTO provider_settings(provider, endpoint, updated_at) VALUES(?, ?, ?) "
+                        "ON CONFLICT(provider) DO UPDATE SET endpoint = excluded.endpoint, updated_at = excluded.updated_at",
+                        (provider, endpoint, utc_now()))
+                else:
+                    connection.execute("DELETE FROM provider_settings WHERE provider = ?", (provider,))
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not save provider settings: {exc}") from exc
 
     def delete_project(self, project_id: str) -> bool:
         """Delete one project and its project-scoped history in one transaction."""

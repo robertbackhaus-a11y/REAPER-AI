@@ -43,7 +43,8 @@
 
   function newStats() {
     return { startedAt: null, finishedAt: null, status: '', activity: '', lastAction: null, pendingAction: null,
-             events: 0, modelCalls: 0, toolCalls: 0, modelActive: false, completed: false, result: null };
+             events: 0, modelCalls: 0, toolCalls: 0, modelActive: false, completed: false, result: null,
+             provider: '', model: '', usage: null };
   }
 
   // Applies one SSE event. Callers deduplicate by SSE event id before calling.
@@ -53,8 +54,9 @@
     if (type === 'run_started' || type === 'recovery_started') { if (time && !stats.startedAt) stats.startedAt = time; stats.status = 'running'; stats.completed = false; stats.finishedAt = null; if (type === 'recovery_started') stats.activity = `Recovery ab ${data.next_stage || 'Checkpoint'}`; }
     else if (type === 'phase_changed') { if (!stats.modelActive) stats.activity = phaseLabels[data.phase] || data.phase || stats.activity; }
     else if (type === 'model_activity') {
+      if (data.provider) stats.provider = data.provider; if (data.model) stats.model = data.model;
       if (data.status === 'started') { stats.modelCalls += 1; stats.modelActive = true; stats.activity = `Modell denkt nach${data.model ? ` (${data.model})` : ''}`; }
-      else if (data.status === 'completed' || data.status === 'failed') stats.modelActive = false;
+      else if (data.status === 'completed' || data.status === 'failed') { stats.modelActive = false; addUsage(stats, data); }
     } else if (type === 'agent_decision') {
       stats.activity = data.decision_kind === 'final' ? 'Ergebnis zusammenfassen' : data.decision_kind === 'invalid' ? 'Ungültige Modellentscheidung, neuer Versuch' : `Nächster Schritt: ${toolActivity(data.tool, data.args)}`;
     } else if (type === 'tool_started') {
@@ -73,6 +75,39 @@
       stats.activity = `Run ${statusLabel(stats.status)}`; stats.modelActive = false;
     }
     return stats;
+  }
+
+  // L05: token usage as the engine reports it per call (model_activity). Part keys are parts of the
+  // input/output totals and are never added to them; a call without reported usage is not zero usage.
+  const usagePartKeys = ['cached_input_tokens', 'reasoning_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
+  function addUsage(stats, data) {
+    if (typeof data.usage_reported !== 'boolean') return;
+    const usage = stats.usage || (stats.usage = { input_tokens: 0, output_tokens: 0 });
+    if (!data.usage_reported) { usage.calls_without_usage = (usage.calls_without_usage || 0) + 1; return; }
+    usage.input_tokens += data.input_tokens || 0; usage.output_tokens += data.output_tokens || 0;
+    for (const key of usagePartKeys) if (typeof data[key] === 'number') usage[key] = (usage[key] || 0) + data[key];
+  }
+  function liveUsage(stats) { return stats?.usage ? { ...stats.usage, model_calls: stats.modelCalls } : null; }
+  const providerNames = { ollama: 'Ollama', openai: 'OpenAI', anthropic: 'Anthropic' };
+  function modelText(run, stats) {
+    const provider = run?.provider || stats?.provider || ''; const model = run?.model || stats?.model || '';
+    if (!provider && !model) return 'nicht erfasst';
+    return [providerNames[provider] || provider || 'Provider unbekannt', model || 'Modell unbekannt'].join(' · ');
+  }
+  function tokens(value) { return Number(value).toLocaleString('de-DE'); }
+  function tokenText(usage, { live = false } = {}) {
+    if (!usage || typeof usage !== 'object' || typeof usage.input_tokens !== 'number') return live ? 'noch keine Verbrauchsangabe' : 'nicht erfasst';
+    const calls = typeof usage.model_calls === 'number' ? usage.model_calls : null; const missing = usage.calls_without_usage || 0;
+    if (calls !== null && calls > 0 && missing >= calls) return 'vom Provider nicht gemeldet';
+    const input = [`Eingabe ${tokens(usage.input_tokens)}`]; const inputParts = [];
+    // OpenAI cached input and Anthropic cache reads/writes have different meanings and stay separate.
+    if (typeof usage.cached_input_tokens === 'number') inputParts.push(`${tokens(usage.cached_input_tokens)} aus Cache`);
+    if (typeof usage.cache_read_input_tokens === 'number') inputParts.push(`${tokens(usage.cache_read_input_tokens)} Cache-Lesen`);
+    if (typeof usage.cache_creation_input_tokens === 'number') inputParts.push(`${tokens(usage.cache_creation_input_tokens)} Cache-Schreiben`);
+    const output = `Ausgabe ${tokens(usage.output_tokens)}${typeof usage.reasoning_tokens === 'number' ? ` (davon ${tokens(usage.reasoning_tokens)} Reasoning)` : ''}`;
+    let text = `${input}${inputParts.length ? ` (davon ${inputParts.join(', ')})` : ''} · ${output}`;
+    if (missing) text += ` · ${missing} Aufruf(e) ohne Verbrauchsangabe, nicht mitgezählt`;
+    return text;
   }
 
   function lastActionText(action) {
@@ -160,7 +195,7 @@
     return lines.join('\n');
   }
 
-  const api = { statusLabel, statusTone, toolActivity, isTestCommand, newStats, applyEvent, lastActionText, formatDuration, elapsedSeconds, liveStatus, summarize, summaryText };
+  const api = { statusLabel, statusTone, toolActivity, isTestCommand, newStats, applyEvent, lastActionText, formatDuration, elapsedSeconds, liveStatus, summarize, summaryText, liveUsage, modelText, tokenText };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.RunStatus = api;
 })(typeof window !== 'undefined' ? window : globalThis);
