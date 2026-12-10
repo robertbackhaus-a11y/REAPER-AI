@@ -15,7 +15,7 @@ REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollam
 | v0.11.0 | Cross-platform and workflow UI | Released |
 | v1.0.0 | Stable autonomous coding release | Released |
 | v1.1.0 | Task workflow, project knowledge, and Git actions | Released (current release) |
-| v1.2.0 | Multi-Provider Integration | Planned (section 7) |
+| v1.2.0 | Multi-Provider Integration | In progress (section 7): L01 and L02 implemented, unreleased |
 | v1.3.0 | Context & Memory Quality | Planned (section 8) |
 | v1.4.0 | Autonomous Reliability | Planned (section 9) |
 
@@ -292,7 +292,7 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 
 **Released in v1.1.0 (`a17d4ff`).** The decision prompt no longer assumes PowerShell: `engine._shell_environment()` describes the shell that the dispatcher actually invokes, Windows PowerShell (`powershell -Command`) on Windows and POSIX `/bin/sh -c` elsewhere, together with the matching syntax hint. This closes the post-release item from section 5. Evidence for this roadmap update: source inspection of `engine.py` and `system_tools.py` only; no dedicated practical run of this change is recorded.
 
-## 7. v1.2.0 — Multi-Provider Integration (planned)
+## 7. v1.2.0 — Multi-Provider Integration (in progress)
 
 **Goal:** Run Sentinel with local and cloud model providers through one provider-neutral model communication path, without changing the agent architecture.
 
@@ -343,8 +343,8 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 
 | ID | Work package | Boundaries and known facts |
 | --- | --- | --- |
-| L01 | Provider-neutral model communication | One small internal call path used by the existing engine; no new framework, agent, or orchestration layer. Precedes all other v1.2.0 packages. |
-| L02 | Migration of the existing Ollama integration | Ollama becomes the first provider behind L01. Existing behavior, `REAPER_OLLAMA_URL`, and the decision options stay unchanged. |
+| L01 | Provider-neutral model communication | One small internal call path used by the existing engine; no new framework, agent, or orchestration layer. Precedes all other v1.2.0 packages. **Implemented, unreleased** (see below). |
+| L02 | Migration of the existing Ollama integration | Ollama becomes the first provider behind L01. Existing behavior, `REAPER_OLLAMA_URL`, and the decision options stay unchanged. **Implemented, unreleased** (see below). |
 | L03 | OpenAI Responses API | Provider behind L01. |
 | L04 | Anthropic Messages API | Provider behind L01. |
 | L05 | Provider and model selection in the GUI | Per project, extending the existing project model settings. Selection is deliberate and manual; automatic multi-model routing remains deferred (section 11). |
@@ -358,6 +358,14 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 | L13 | Functional provider acceptance | Practical runs for Ollama, OpenAI, and Anthropic on documented fixtures with independent functional checks, following the C01–C05 discipline. MODELCHOICE.md is updated with observed results only. Acceptance package and release condition of v1.2.0. |
 | L14 | Cost overview and configurable cost budget | Local price configuration and optional estimated budget; see binding decisions. |
 | L15 | OpenAI-compatible local endpoints | Optional; not release-blocking. After L01–L13. |
+
+### L01/L02 — provider contract and Ollama migration (implemented, unreleased)
+
+`src/reaper_ai/providers.py` is the provider-neutral call path. `ModelRequest` carries provider ID, model ID, system and user prompt, provider-dependent model parameters, the per-call timeout, and the remaining run wall-time budget (the effective timeout is the smaller of both). `ModelResponse` carries the parsed JSON decision object, input and output tokens when the provider reports them (`None` otherwise), the separate thinking text when present, and optional model information (Ollama: reported model, `done_reason`, durations). `parse_decision()` applies the existing JSON decision contract for every provider (text content, at most 80,000 characters, a JSON object). Every failure becomes a `ProviderError` with a `kind` (`configuration`, `timeout`, `connection`, `http`, `invalid_response`); `ProviderTimeout` keeps the previous `timed_out` run status, and every other provider error stays an invalid-decision observation for the next decision, as before. `get_provider()` rejects an unknown provider ID instead of falling back.
+
+`OllamaProvider` holds everything Ollama-specific that was in `engine.py` and `api.py`: `REAPER_OLLAMA_URL`, `/api/chat` with `format: "json"`, `stream: false`, `think: false`, the decision options and their defaults (`temperature`, `top_p`, `top_k`, `num_ctx`), `prompt_eval_count`/`eval_count`, `message.thinking`, and the `/api/tags` model list used by `GET /models`. HTTP errors now carry Ollama's own error text (for example `HTTP 404: model '…' not found`). `engine.ask_json()` builds the request from `REAPER_MODEL` and `REAPER_MODEL_OPTIONS` and keeps its signature, metrics, and events; `model_activity` additionally carries `provider`, `usage_reported` on completion, and a new `failed` status with the error kind, which the run status panel treats as the end of the model call. The engine always uses the default provider; provider selection, persistence, and recovery with a stored provider remain L05/L12. `httpx` stays the only HTTP client; there is no new dependency, LangGraph graph, tool, checkpoint, or database change.
+
+Evidence: the existing 45 unit tests plus two new tests in `tests/test_providers.py` (Ollama request, options, budget timeout, tokens, events; error mapping) pass, 47 in total. Practical run on 10 December 2026 through the API with a real Ollama server and `qwen3.8-q5:latest` in a throwaway Git repository: the task to fix `median()` completed with six valid JSON decisions (five actions, one final), five tool calls including a failed shell command that Sentinel corrected, and a passing verification command. An independent check outside the run (odd, even, float, tuple, empty input, input not mutated) passed. The run usage (6 model calls, 18,093 input and 1,797 output tokens) equals the sum of the six `model_activity` events, all with `provider: "ollama"`. Against the real server, an unknown model produced `ProviderError(kind="http", status 404)` with Ollama's message, and an unreachable endpoint made `GET /models` return 503. Not practically checked: checkpoint recovery and cancellation against a real model after this change (covered only by the existing unit tests), and Linux/macOS.
 
 ## 8. v1.3.0 — Context & Memory Quality (planned)
 

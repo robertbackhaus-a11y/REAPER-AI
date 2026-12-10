@@ -11,8 +11,9 @@ import unittest
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-PROBE = ("import json; from reaper_ai import api, engine; "
-         "print(json.dumps({'api': api.OLLAMA_BASE, 'engine': engine.OLLAMA_URL}))")
+# API and engine both use the default provider; importing them must keep that provider's endpoint.
+PROBE = ("import json; from reaper_ai import api, engine, providers; p = providers.get_provider(engine.PROVIDER); "
+         "print(json.dumps({'api': providers.get_provider().base_url, 'engine': p.chat_url}))")
 
 
 def endpoints(value=None):

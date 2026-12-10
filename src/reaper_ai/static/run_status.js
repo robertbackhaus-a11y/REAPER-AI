@@ -54,7 +54,7 @@
     else if (type === 'phase_changed') { if (!stats.modelActive) stats.activity = phaseLabels[data.phase] || data.phase || stats.activity; }
     else if (type === 'model_activity') {
       if (data.status === 'started') { stats.modelCalls += 1; stats.modelActive = true; stats.activity = `Modell denkt nach${data.model ? ` (${data.model})` : ''}`; }
-      else if (data.status === 'completed') stats.modelActive = false;
+      else if (data.status === 'completed' || data.status === 'failed') stats.modelActive = false;
     } else if (type === 'agent_decision') {
       stats.activity = data.decision_kind === 'final' ? 'Ergebnis zusammenfassen' : data.decision_kind === 'invalid' ? 'Ungültige Modellentscheidung, neuer Versuch' : `Nächster Schritt: ${toolActivity(data.tool, data.args)}`;
     } else if (type === 'tool_started') {

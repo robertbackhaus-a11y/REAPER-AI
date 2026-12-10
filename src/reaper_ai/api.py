@@ -15,13 +15,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from reaper_ai import __version__, mcp_client, tools
 from reaper_ai.persistence import StorageError, Store
+from reaper_ai.providers import ProviderError, get_provider
 from reaper_ai.repository_index import RepositoryIndexError, refresh_project_index
 
 app = FastAPI(title="REAPER-AI", version=__version__)
@@ -224,23 +224,13 @@ def health():
             "storage_error": _startup_storage_error}
 
 
-# REAPER_OLLAMA_URL selects another Ollama server; the engine child inherits it.
-OLLAMA_BASE = os.environ.get("REAPER_OLLAMA_URL", "").strip().rstrip("/") or "http://127.0.0.1:11434"
-
-
 def _installed_models() -> list[str]:
+    # The default provider (Ollama, REAPER_OLLAMA_URL) lists the models; the engine child uses the same provider.
+    provider = get_provider()
     try:
-        response = httpx.get(f"{OLLAMA_BASE}/api/tags", timeout=5.0)
-        response.raise_for_status()
-        payload = response.json()
-        models = payload.get("models", [])
-        if not isinstance(models, list):
-            raise ValueError("Invalid Ollama models response")
-        names = [item["name"] for item in models
-                 if isinstance(item, dict) and isinstance(item.get("name"), str)]
-        return sorted(set(names), key=str.casefold)
-    except (httpx.HTTPError, ValueError, KeyError) as exc:
-        raise HTTPException(status_code=503, detail=f"Ollama models unavailable: {exc}") from exc
+        return provider.list_models()
+    except ProviderError as exc:
+        raise HTTPException(status_code=503, detail=f"{provider.label} models unavailable: {exc}") from exc
 
 
 @app.get("/models")

@@ -14,18 +14,18 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypedDict
 
-import httpx
 from langgraph.graph import END, START, StateGraph
 
 from reaper_ai.agent import AgentState, dispatch_tool, new_agent_state
 from reaper_ai.mcp_client import discover_mcp_tools
 from reaper_ai.persistence import StorageError, Store
+from reaper_ai.providers import DEFAULT_PROVIDER, ModelRequest, ProviderError, ProviderTimeout, get_provider
 
-OLLAMA_BASE = os.environ.get("REAPER_OLLAMA_URL", "").strip().rstrip("/") or "http://127.0.0.1:11434"
-OLLAMA_URL = f"{OLLAMA_BASE}/api/chat"
+# Ollama is the only provider (L02); per-project provider selection is a later package.
+PROVIDER = DEFAULT_PROVIDER
 MODEL = os.environ.get("REAPER_MODEL", "qwen3.6:35b")
 MAX_WALL_SECONDS = 600
-_MAX_REPLY_CHARS = 80_000
+_MODEL_CALL_TIMEOUT_SECONDS = 300.0
 _MODEL_PROTOCOL_OVERHEAD_BYTES = 512
 _MAX_THINKING_CHARS = 12_000
 _RUN = ContextVar("reaper_run_metrics", default=None)
@@ -75,18 +75,13 @@ def _model_context_budget() -> int:
     return max(8_000, min(configured, 96_000))
 
 
-def _ollama_options() -> dict[str, Any]:
-    """Read the per-run model snapshot while retaining legacy defaults."""
-    options: dict[str, Any] = {"temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16_384}
+def _model_options() -> dict[str, Any]:
+    """Read the per-run model parameter snapshot; the provider applies its own defaults."""
     try:
         configured = json.loads(os.environ.get("REAPER_MODEL_OPTIONS", "{}"))
     except json.JSONDecodeError:
         configured = {}
-    if isinstance(configured, dict):
-        for key in options:
-            if key in configured:
-                options[key] = configured[key]
-    return options
+    return configured if isinstance(configured, dict) else {}
 
 
 def _shell_environment() -> str:
@@ -211,46 +206,43 @@ class AgentRunState(TypedDict):
 
 
 def ask_json(system: str, user: str) -> dict[str, Any]:
+    """Request one JSON decision through the provider-neutral model call path."""
     metrics = _budget()
-    timeout = 300.0
+    remaining = None
     if metrics is not None:
         metrics["model_calls"] += 1
-        timeout = max(0.1, min(timeout, metrics["deadline"] - time.monotonic()))
-    _emit_event("model_activity", status="started", model=MODEL)
-    with httpx.Client(timeout=timeout) as client:
-        response = client.post(OLLAMA_URL, json={
-            "model": MODEL,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "format": "json", "stream": False, "think": False,
-            "options": _ollama_options(),
-        })
-        response.raise_for_status()
-        payload = response.json()
+        remaining = metrics["deadline"] - time.monotonic()
+    provider = get_provider(PROVIDER)
+    request = ModelRequest(provider=PROVIDER, model=MODEL, system=system, user=user, options=_model_options(),
+                           timeout_seconds=_MODEL_CALL_TIMEOUT_SECONDS, remaining_seconds=remaining)
+    _emit_event("model_activity", status="started", provider=PROVIDER, model=MODEL)
+    try:
+        response = provider.decide(request)
+    except ProviderError as exc:
+        _remember_thinking(provider, exc.thinking)
+        _emit_event("model_activity", status="failed", provider=PROVIDER, model=MODEL,
+                    error_kind=exc.kind, error=_short_text(str(exc)))
+        raise
+    input_tokens = response.input_tokens or 0
+    output_tokens = response.output_tokens or 0
     if metrics is not None:
-        metrics["input_tokens"] += payload.get("prompt_eval_count") or 0
-        metrics["output_tokens"] += payload.get("eval_count") or 0
-    _emit_event("model_activity", status="completed", model=MODEL,
-                input_tokens=payload.get("prompt_eval_count") or 0,
-                output_tokens=payload.get("eval_count") or 0)
-    message = payload["message"]
-    raw = message["content"]
-    thinking = message.get("thinking")
-    if not isinstance(thinking, str):
-        thinking = ""
+        metrics["input_tokens"] += input_tokens
+        metrics["output_tokens"] += output_tokens
+    _emit_event("model_activity", status="completed", provider=PROVIDER, model=MODEL,
+                input_tokens=input_tokens, output_tokens=output_tokens,
+                usage_reported=response.input_tokens is not None and response.output_tokens is not None)
+    _remember_thinking(provider, response.thinking)
+    return response.decision
+
+
+def _remember_thinking(provider: Any, thinking: str) -> None:
     _LAST_MODEL_RESPONSE.set({
+        "provider": provider.provider_id,
+        "missing_reason": f"{provider.label} response did not contain {provider.thinking_source}",
         "thinking_available": bool(thinking),
         "thinking": thinking[:_MAX_THINKING_CHARS],
         "thinking_truncated": len(thinking) > _MAX_THINKING_CHARS,
     })
-    if len(raw) > _MAX_REPLY_CHARS:
-        raise ValueError("Model output exceeds 80,000 characters")
-    result = json.loads(raw)
-    if not isinstance(result, dict):
-        raise ValueError("Model response must be a JSON object")
-    return result
 
 
 _AGENT_DECISION_SYSTEM = """You are Sentinel, an autonomous local work agent. Return JSON only; never expose chain-of-thought.
@@ -1527,11 +1519,11 @@ def _trace_result(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _emit_model_thinking(*, trace_id: str, step: int) -> None:
-    """Expose only the separate Ollama thinking field when the server supplied it."""
+    """Expose only the provider's separate thinking field when the provider supplied it."""
     response = _LAST_MODEL_RESPONSE.get()
     if not isinstance(response, dict) or not response.get("thinking_available"):
-        _emit_event("model_thinking", trace_id=trace_id, step=step, model=MODEL,
-                    available=False, reason="Ollama response did not contain message.thinking")
+        reason = (response or {}).get("missing_reason") or "No model response was received"
+        _emit_event("model_thinking", trace_id=trace_id, step=step, model=MODEL, available=False, reason=reason)
         return
     _emit_event("model_thinking", trace_id=trace_id, step=step, model=MODEL, available=True,
                 thinking=response.get("thinking", ""), truncated=bool(response.get("thinking_truncated")))
@@ -1607,7 +1599,7 @@ def agent_decide(state: AgentRunState) -> dict[str, Any]:
     _LAST_MODEL_RESPONSE.set(None)
     try:
         decision = ask_json(system, prompt)
-    except (RunBudgetExceeded, httpx.TimeoutException):
+    except (RunBudgetExceeded, ProviderTimeout):
         raise
     except Exception as exc:
         error = f"Agent decision failed: {exc}"
@@ -1924,7 +1916,7 @@ def run(task: str, workspace: str) -> dict[str, Any]:
             ]
         result["tool_calls"] = outcome.get("agent", {}).get("budgets", {}).get("tool_calls", 0)
         return _complete(result, run_id)
-    except (RunBudgetExceeded, httpx.TimeoutException) as exc:
+    except (RunBudgetExceeded, ProviderTimeout) as exc:
         return _complete({"status": "timed_out", "reason": str(exc), "changed_files": [], "checks": [],
                           "usage": {"model_calls": metrics["model_calls"],
                           "input_tokens": metrics["input_tokens"], "output_tokens": metrics["output_tokens"],
