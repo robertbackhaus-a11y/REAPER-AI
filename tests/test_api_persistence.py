@@ -54,7 +54,11 @@ class ApiPersistenceTests(unittest.TestCase):
 
         api._watch("watched-run", FinishedProcess())
         stored = api._store.get_run("watched-run")
+        usage = stored["result"].pop("usage")
         self.assertEqual(stored["result"], result)
+        # L08: a run without provider calls reports zero recorded calls, not unknown usage as zero tokens.
+        self.assertEqual((usage["scope"], usage["model_calls"], usage["usage_complete"]), ("run", 0, True))
+        self.assertNotIn("input_tokens", usage)
         self.assertEqual(api._store.list_stage_results("watched-run")[0]["stage"], "verify")
         messages = api._store.get_conversation_detail(conversation["id"])["messages"]
         self.assertEqual(messages[0]["role"], "assistant")

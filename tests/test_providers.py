@@ -63,17 +63,20 @@ class OllamaProviderTests(unittest.TestCase):
         request = providers.ModelRequest(provider="ollama", model="m", system="s", user="u")
         cases = [
             (lambda _: (_ for _ in ()).throw(httpx.ReadTimeout("timed out")), providers.ProviderTimeout, "timeout"),
-            (lambda _: httpx.Response(404, json={"error": "model 'm' not found"}), providers.ProviderError, "http"),
+            (lambda _: httpx.Response(404, json={"error": "model 'm' not found"}), providers.ProviderError,
+             "model_unavailable"),
             (lambda _: httpx.Response(200, json={"message": {"content": "not json"}}),
-             providers.ProviderError, "invalid_response"),
+             providers.ProviderError, "invalid_json"),
             (lambda _: httpx.Response(200, json={"message": {"content": "[1]"}}),
-             providers.ProviderError, "invalid_response"),
+             providers.ProviderError, "invalid_json"),
+            (lambda _: httpx.Response(200, json={"done": True}), providers.ProviderError, "invalid_response"),
         ]
         for handler, error_type, kind in cases:
             with self.subTest(kind=kind), ollama_client(handler, []), self.assertRaises(error_type) as caught:
                 provider.decide(request)
             self.assertEqual(caught.exception.kind, kind)
-            if kind == "http":
+            if kind == "model_unavailable":
+                self.assertEqual(caught.exception.disposition, "fail")
                 self.assertIn("HTTP 404: model 'm' not found", str(caught.exception))
         with self.assertRaises(providers.ProviderError):
             providers.get_provider("unknown")

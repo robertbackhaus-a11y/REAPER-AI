@@ -122,7 +122,7 @@ class OpenAIProviderTests(unittest.TestCase):
             (error(429, "insufficient_quota", error_type="insufficient_quota"), "quota", "fail"),
             (error(429, "rate_limit_exceeded", headers={"retry-after": "7"}), "rate_limit", "retry"),
             (error(503, "server_is_overloaded"), "server", "retry"),
-            (lambda _: httpx.Response(307, headers={"location": "https://elsewhere.example/v1/responses"}), "http", "fail"),
+            (lambda _: httpx.Response(307, headers={"location": "https://elsewhere.example/v1/responses"}), "other", "fail"),
             (throw(httpx.ConnectError("refused")), "connection", "retry"),
             (throw(httpx.ReadTimeout("timed out")), "timeout", "observe"),
             (lambda _: httpx.Response(200, json=response_payload(
@@ -131,7 +131,7 @@ class OpenAIProviderTests(unittest.TestCase):
                 status="incomplete", incomplete_details={"reason": "content_filter"})), "refusal", "observe"),
             (lambda _: httpx.Response(200, json=response_payload(output=[{"type": "message", "content": [
                 {"type": "refusal", "refusal": "I can't help with that."}]}])), "refusal", "observe"),
-            (lambda _: httpx.Response(200, json=response_payload(text="not json")), "invalid_response", "observe"),
+            (lambda _: httpx.Response(200, json=response_payload(text="not json")), "invalid_json", "observe"),
             (lambda _: httpx.Response(200, json=response_payload(output=[])), "invalid_response", "observe"),
         ]
         for handler, kind, disposition in cases:

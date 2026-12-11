@@ -5,6 +5,10 @@
 Windows uses a Job Object. Linux and macOS run the engine in a dedicated POSIX
 session, so timeout and cancellation can terminate that process group. No
 service or third-party dependency is required.
+
+With ``--parent-pid`` (set by the API) the supervisor also ends the engine when
+that process ends, including a hard kill: an orphaned engine would otherwise keep
+calling, and paying, its provider with no API to record, budget, or cancel it.
 """
 
 import argparse
@@ -13,6 +17,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -85,10 +90,16 @@ if sys.platform == "win32":
     kernel.OpenThread.restype = wintypes.HANDLE
     kernel.ResumeThread.argtypes = (wintypes.HANDLE,)
     kernel.ResumeThread.restype = wintypes.DWORD
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
 
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
     TH32CS_SNAPTHREAD = 0x00000004
+    SYNCHRONIZE = 0x00100000
+    WAIT_OBJECT_0 = 0
     THREAD_SUSPEND_RESUME = 0x0002
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
@@ -125,11 +136,55 @@ def _resume_process_threads(pid: int) -> None:
         raise RuntimeError("Could not resume suspended engine process")
 
 
+class ParentExited(Exception):
+    """The API process that started this supervisor has ended."""
+
+
+class _ParentWatch:
+    """Watches the API process. On Windows an open handle keeps the identity even if the PID is reused."""
+
+    def __init__(self, pid: int | None):
+        self.pid = pid
+        self.handle = None
+        if pid and sys.platform == "win32":
+            self.handle = kernel.OpenProcess(SYNCHRONIZE, False, pid)
+            if not self.handle:
+                raise ParentExited()
+
+    def alive(self) -> bool:
+        if not self.pid:
+            return True
+        if sys.platform == "win32":
+            return kernel.WaitForSingleObject(self.handle, 0) != WAIT_OBJECT_0
+        return os.getppid() == self.pid
+
+    def close(self) -> None:
+        if self.handle:
+            kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _wait(proc: subprocess.Popen, timeout: int, parent: _ParentWatch | None) -> int:
+    """Wait for the engine like ``proc.wait(timeout)``, but end early when the API process is gone."""
+    if parent is None or not parent.pid:
+        return proc.wait(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        try:
+            return proc.wait(timeout=min(1.0, remaining))
+        except subprocess.TimeoutExpired:
+            if not parent.alive():
+                raise ParentExited()
+
+
 def _engine_command(workspace: str, task: str) -> list[str]:
     return [sys.executable, "-m", "reaper_ai.engine", "--workspace", workspace, "--task", task]
 
 
-def _supervise_windows(workspace: str, task: str, timeout: int) -> int:
+def _supervise_windows(workspace: str, task: str, timeout: int, parent: _ParentWatch | None = None) -> int:
     job = _check(kernel.CreateJobObjectW(None, None), "CreateJobObject")
     proc = None
     try:
@@ -148,12 +203,15 @@ def _supervise_windows(workspace: str, task: str, timeout: int) -> int:
                "AssignProcessToJobObject")
         _resume_process_threads(proc.pid)
         try:
-            rc = proc.wait(timeout=timeout)
+            rc = _wait(proc, timeout, parent)
             print(f"ENGINE_EXIT: {rc}", flush=True)
             return rc
         except subprocess.TimeoutExpired:
             print(f"ENGINE_TIMEOUT: {timeout}s; terminating process tree", flush=True)
             return 2
+        except ParentExited:
+            print("API_EXITED: terminating process tree", flush=True)
+            return 3
         except KeyboardInterrupt:
             print("ENGINE_CANCELLED: terminating process tree", flush=True)
             return 130
@@ -188,7 +246,7 @@ def _terminate_posix_group(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
-def _supervise_posix(workspace: str, task: str, timeout: int) -> int:
+def _supervise_posix(workspace: str, task: str, timeout: int, parent: _ParentWatch | None = None) -> int:
     proc = None
     previous_handlers: dict[int, object] = {}
 
@@ -200,7 +258,7 @@ def _supervise_posix(workspace: str, task: str, timeout: int) -> int:
             previous_handlers[signum] = signal.signal(signum, _cancel_signal)
         proc = subprocess.Popen(_engine_command(workspace, task), cwd=str(Path.cwd()), start_new_session=True)
         try:
-            rc = proc.wait(timeout=timeout)
+            rc = _wait(proc, timeout, parent)
             print(f"ENGINE_EXIT: {rc}", flush=True)
             return rc
         except subprocess.TimeoutExpired:
@@ -208,6 +266,11 @@ def _supervise_posix(workspace: str, task: str, timeout: int) -> int:
             _terminate_posix_group(proc)
             proc = None
             return 2
+        except ParentExited:
+            print("API_EXITED: terminating process group", flush=True)
+            _terminate_posix_group(proc)
+            proc = None
+            return 3
         except KeyboardInterrupt:
             print("ENGINE_CANCELLED: terminating process group", flush=True)
             _terminate_posix_group(proc)
@@ -220,12 +283,20 @@ def _supervise_posix(workspace: str, task: str, timeout: int) -> int:
             signal.signal(signum, handler)
 
 
-def supervise(workspace: str, task: str, timeout: int) -> int:
+def supervise(workspace: str, task: str, timeout: int, parent_pid: int | None = None) -> int:
     if timeout <= 0:
         raise ValueError("Timeout must be positive")
-    if sys.platform == "win32":
-        return _supervise_windows(workspace, task, timeout)
-    return _supervise_posix(workspace, task, timeout)
+    try:
+        parent = _ParentWatch(parent_pid)
+    except ParentExited:
+        print("API_EXITED: engine not started", flush=True)
+        return 3
+    try:
+        if sys.platform == "win32":
+            return _supervise_windows(workspace, task, timeout, parent)
+        return _supervise_posix(workspace, task, timeout, parent)
+    finally:
+        parent.close()
 
 
 def main() -> None:
@@ -233,9 +304,10 @@ def main() -> None:
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--task", required=True)
     parser.add_argument("--timeout", type=int, default=660)
+    parser.add_argument("--parent-pid", type=int, default=None)
     args = parser.parse_args()
     try:
-        raise SystemExit(supervise(args.workspace, args.task, args.timeout))
+        raise SystemExit(supervise(args.workspace, args.task, args.timeout, args.parent_pid))
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"SUPERVISOR_ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)

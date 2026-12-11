@@ -369,3 +369,12 @@ h1 { margin: 0; color: #f0f7ff; font-size: 18px; letter-spacing: .01em; }
 .siwc-button:disabled { opacity: .6; cursor: default; }
 .siwc-dialog { max-width: 420px; }
 .provider-models { max-height: 140px; margin: 0; padding-left: 18px; overflow: auto; font-size: 12px; }
+.usage-list { display: grid; gap: 4px; font-size: 12px; }
+/* L14: budget controls and the local price list. */
+.budget-control { display: flex; flex-wrap: wrap; gap: 6px; align-items: end; margin: 6px 0; }
+.budget-control[hidden] { display: none; }
+.budget-control label, .budget-grid label { display: grid; gap: 2px; font-size: 12px; }
+.budget-control input { width: 9em; }
+.price-list { max-height: 14em; overflow: auto; }
+#price-local { width: 100%; font-family: monospace; font-size: 12px; }
+#run-budget, #run-cost { white-space: pre-line; }

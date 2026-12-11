@@ -21,8 +21,8 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from reaper_ai import __version__, chatgpt_auth, credential_store, mcp_client, tools
-from reaper_ai.persistence import StorageError, Store
+from reaper_ai import __version__, chatgpt_auth, credential_store, mcp_client, pricing, tools
+from reaper_ai.persistence import StorageError, Store, run_result_usage
 from reaper_ai.providers import (DEFAULT_PROVIDER, PROVIDER_IDS, OpenAIProvider, ProviderError,
                                  credential_environment, credential_status, enable_credential_store, get_provider,
                                  provider_class, take_credentials, validate_auth, validate_endpoint)
@@ -132,9 +132,57 @@ _active: str | None = None
 _procs: dict[str, subprocess.Popen] = {}
 _MAX_LOG = 128_000
 _store = Store()
+
+
+def _billing(provider_id: str | None, auth: str | None) -> str:
+    """How a run's provider calls are billed: local, api, or chatgpt_plan (never priced as API usage)."""
+    if (provider_id or DEFAULT_PROVIDER) == DEFAULT_PROVIDER:
+        return "local"
+    return "chatgpt_plan" if provider_id == "openai" and auth == "chatgpt" else "api"
+
+
+def _with_run_usage(entry: dict, result: Any) -> Any:
+    """L08: replace the usage of the last engine process with the run-wide record of all its processes.
+
+    Calls of the ended process that never finished become ``interrupted``. A run's usage therefore
+    survives recovery (which resets the stored result) and API restarts, and nothing is counted twice:
+    each provider call is one ``provider_calls`` row.
+    """
+    if result is not None and not isinstance(result, dict):
+        return result
+    process = result.get("usage") if isinstance(result, dict) and isinstance(result.get("usage"), dict) else {}
+    defaults = {"provider": entry.get("provider") or DEFAULT_PROVIDER, "model": entry.get("model"),
+                "billing": _billing(entry.get("provider"), entry.get("provider_auth")),
+                "auth": entry.get("provider_auth") or ("none" if (entry.get("provider") or DEFAULT_PROVIDER)
+                                                       == DEFAULT_PROVIDER else "api_key")}
+    try:
+        _store.interrupt_provider_calls(entry["run_id"])
+        summary = _store.usage_summary(run_id=entry["run_id"])
+    except StorageError as exc:
+        if result is not None:
+            result["usage"] = {**process, "usage_complete": False, "usage_recording_error": str(exc)[:300]}
+        return result
+    if result is None:
+        if not summary["calls"]:
+            return None
+        # A cancelled engine reports no result; its recorded provider calls still count.
+        result = {"status": entry.get("status"), "engine_result": False}
+    usage = run_result_usage(summary, {**defaults, **process})
+    if process.get("usage_recording_error"):
+        usage.update(usage_complete=False, usage_recording_error=process["usage_recording_error"])
+    if process.get("pricing_error"):
+        usage["pricing_error"] = process["pricing_error"]
+    result["usage"] = usage
+    return result
+
+
 try:
     _interrupted_on_startup = _store.interrupt_active_runs()
     _store.interrupt_running_tasks()
+    for _run_id in _interrupted_on_startup:
+        _run = _store.get_run(_run_id)
+        if _run is not None:
+            _store.set_run_result(_run_id, _with_run_usage(_run, _run.get("result")))
     _startup_storage_error: str | None = None
 except StorageError as _startup_error:
     _interrupted_on_startup = []
@@ -291,6 +339,7 @@ def _watch(run_id: str, proc: subprocess.Popen) -> None:
             entry["result"] = {"status": "interrupted", "reason": "Engine exited without a terminal result"}
         else:
             entry["status"] = "failed"
+        entry["result"] = _with_run_usage(entry, entry["result"])
         if _active == run_id:
             _active = None
         _procs.pop(run_id, None)
@@ -870,6 +919,33 @@ def get_project(project_id: str):
     return _project_or_404(project_id)
 
 
+_USAGE_GROUPS = ("provider", "model", "auth", "billing")
+
+
+@app.get("/projects/{project_id}/usage")
+def get_project_usage(project_id: str):
+    """L08: recorded provider usage of the project, per provider configuration and per task.
+
+    Only reported values are summed; ``complete`` false means the known sums may be incomplete
+    (unreported usage, interrupted calls, or runs from before per-call recording). ``cost`` holds the
+    calculated API consumption value (L14) and ``budget`` the project budget.
+    """
+    project = _project_or_404(project_id)
+    try:
+        summary = _store.usage_summary(project_id=project_id, group_by=_USAGE_GROUPS)
+        tasks = {task["task_id"]: task["title"] for task in _store.list_tasks(project_id)}
+        by_task = _store.usage_summary(project_id=project_id, group_by=("task_id",))["groups"] if tasks else []
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    summary["tasks"] = [{**group, "title": tasks[group["key"]["task_id"]]} for group in by_task
+                        if group["key"]["task_id"] in tasks]
+    try:
+        summary["budget"] = _store.budget_status(project_id=project_id)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    return {"project_id": project["project_id"], **summary}
+
+
 @app.patch("/projects/{project_id}")
 def update_project(project_id: str, request: ProjectUpdateRequest):
     existing = _project_or_404(project_id)
@@ -1434,6 +1510,8 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
                      "workspace": str(root), "provider": provider_id, "provider_endpoint": provider_endpoint,
                      "provider_auth": provider_auth, "provider_account": provider_account, "model": model, "model_options": model_options,
                      "project_system_prompt": project_system_prompt, "task": request.task, "timeout": request.timeout,
+                     # L14: the project's run budget at start, recorded with the run (adjustable per run later).
+                     "budget_usd": project.get("run_budget_usd") if project else None,
                      "status": "running",
                      "started_at": _utc(), "finished_at": None, "exit_code": None, "result": None,
                      "log_path": str(log_path)}
@@ -1452,8 +1530,10 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
                 "\n\nRelevant durable memory follows. User decisions and observed results are advisory; "
                 "re-check repository facts before relying on them.\n" + durable_memory
             )
+        # The supervisor ends the engine when this API process ends, even when it is killed (L14 pre-check):
+        # an orphaned engine would keep calling (and paying) the provider outside any control.
         cmd = [sys.executable, "-u", "-m", "reaper_ai.supervisor", "--workspace", str(root),
-               "--task", engine_task, "--timeout", str(request.timeout)]
+               "--task", engine_task, "--timeout", str(request.timeout), "--parent-pid", str(os.getpid())]
         try:
             with log_path.open("wb") as output:
                 env = _engine_environment(provider_id, provider_endpoint, model, model_options, provider_auth,
@@ -1502,7 +1582,8 @@ def _recovery_record(run_id: str) -> tuple[dict, dict | None, bool, str]:
         checkpoint = _store.get_checkpoint(run_id)
     except StorageError as exc:
         raise _storage_failure(exc) from exc
-    allowed = {"interrupted", "cancelled", "timed_out"}
+    # L14: a run stopped by its cost budget resumes after the budget was adjusted or disabled.
+    allowed = {"interrupted", "cancelled", "timed_out", "budget_exceeded"}
     if entry["status"] not in allowed:
         return entry, checkpoint, False, f"Run status {entry['status']} cannot be resumed"
     # An earlier attempt must not be continued once its conversation has moved on.
@@ -1532,6 +1613,111 @@ def _recovery_record(run_id: str) -> tuple[dict, dict | None, bool, str]:
             raise _storage_failure(exc) from exc
         return entry, checkpoint, False, "Checkpoint belongs to the retired static pipeline or has an unsupported next stage"
     return entry, checkpoint, True, "Explicit user action can resume at the next stage"
+
+
+@app.get("/runs/{run_id}/usage")
+def get_run_usage(run_id: str):
+    """L08: every provider call of a run (all processes and recoveries) and their aggregated usage."""
+    entry = _entry(run_id)
+    try:
+        summary = _store.usage_summary(run_id=run_id, group_by=_USAGE_GROUPS)
+        calls = _store.list_provider_calls(run_id)
+        budget = _store.budget_status(run_id=run_id)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    for call in calls:
+        call["price"] = _store._decoded(call.pop("price_json", None))
+    return {"run_id": run_id, "status": entry["status"], **summary, "budget": budget, "call_records": calls}
+
+
+class BudgetRequest(BaseModel):
+    """USD amounts as decimal strings (``"5.00"``); null or "" disables the budget (L14)."""
+    budget_usd: str | int | None = None
+
+
+class ProjectBudgetRequest(BaseModel):
+    run_budget_usd: str | int | None = None
+    project_budget_usd: str | int | None = None
+
+
+def _budget_value(value: Any, field: str) -> str | None:
+    try:
+        return pricing.budget_amount(value, field)
+    except pricing.PricingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.put("/runs/{run_id}/budget")
+def set_run_budget(run_id: str, request: BudgetRequest):
+    """L14: adjust or disable one run's budget, e.g. before resuming a run stopped by its budget.
+
+    Already used and reserved amounts stay counted; a resume never resets the run budget.
+    """
+    entry = _entry(run_id)
+    if entry["status"] in ("running", "cancelling"):
+        raise HTTPException(status_code=409, detail="The budget of a running run cannot be changed")
+    budget = _budget_value(request.budget_usd, "budget_usd")
+    try:
+        _store.set_run_budget(run_id, budget)
+        status = _store.budget_status(run_id=run_id)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    with _lock:
+        if run_id in _runs:
+            _runs[run_id]["budget_usd"] = budget
+    return {"run_id": run_id, "budget_usd": budget, **status}
+
+
+@app.get("/projects/{project_id}/budget")
+def get_project_budget(project_id: str):
+    project = _project_or_404(project_id)
+    try:
+        status = _store.budget_status(project_id=project_id)
+        changes = _store.list_budget_changes(project_id)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    return {"project_id": project_id, "run_budget_usd": project.get("run_budget_usd"),
+            "project_budget_usd": project.get("project_budget_usd"),
+            "project_budget_since": project.get("project_budget_since"), **status, "changes": changes}
+
+
+@app.put("/projects/{project_id}/budget")
+def set_project_budget(project_id: str, request: ProjectBudgetRequest):
+    """L14: optional run budget (for each new run) and cumulative project budget; both disabled by default.
+
+    Enabling the project budget starts its scope now; earlier costs stay visible but are not counted.
+    """
+    _project_or_404(project_id)
+    run_budget = _budget_value(request.run_budget_usd, "run_budget_usd")
+    project_budget = _budget_value(request.project_budget_usd, "project_budget_usd")
+    try:
+        _store.set_project_budget(project_id, run_budget_usd=run_budget, project_budget_usd=project_budget)
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
+    return get_project_budget(project_id)
+
+
+@app.get("/prices")
+def get_prices():
+    """L14: the effective local model prices (official list prices of a release, replaced by local entries)."""
+    try:
+        return pricing.price_list()
+    except pricing.PricingError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+class LocalPricesRequest(BaseModel):
+    prices: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
+
+
+@app.put("/prices/local")
+def set_local_prices(request: LocalPricesRequest):
+    """Replace the user's local price entries; applies from the next provider call, never to recorded costs."""
+    try:
+        pricing.save_local_prices(request.prices)
+        return pricing.price_list()
+    except pricing.PricingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.get("/runs/{run_id}/recovery")
@@ -1567,7 +1753,7 @@ def resume_run(run_id: str):
         raise _storage_failure(exc) from exc
     log_path = Path(tempfile.gettempdir()) / f"reaper-api-{run_id}-recovery.log"
     cmd = [sys.executable, "-u", "-m", "reaper_ai.supervisor", "--workspace", str(root),
-           "--task", entry["task"], "--timeout", str(entry["timeout"])]
+           "--task", entry["task"], "--timeout", str(entry["timeout"]), "--parent-pid", str(os.getpid())]
     with _lock:
         if _active is not None:
             raise HTTPException(status_code=409, detail=f"Run {_active} is still active")

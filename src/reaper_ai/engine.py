@@ -10,17 +10,19 @@ import os
 import re
 import sys
 import time
+import uuid
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from reaper_ai import pricing
 from reaper_ai.agent import AgentState, dispatch_tool, new_agent_state
 from reaper_ai.mcp_client import discover_mcp_tools
 from reaper_ai.persistence import StorageError, Store
-from reaper_ai.providers import (DEFAULT_PROVIDER, USAGE_PART_KEYS, ModelRequest, ProviderError, ProviderTimeout,
-                                 get_provider, take_credentials)
+from reaper_ai.providers import (DEFAULT_PROVIDER, USAGE_KEYS, ModelRequest, ProviderError, ProviderTimeout,
+                                 get_provider, normalize_usage, redact, take_credentials)
 
 # The run's provider configuration, set by the API from the run record (start and recovery).
 # Without it (direct CLI use) the engine keeps the previous default: Ollama.
@@ -65,6 +67,20 @@ def _emit_event(kind: str, **payload: Any) -> None:
 
 class RunBudgetExceeded(RuntimeError):
     pass
+
+
+class CostBudgetStop(RuntimeError):
+    """L14: a paid provider call was not released by the local run or project budget.
+
+    No request was sent. The run stops with status ``budget_exceeded`` (distinct from a provider-side
+    ``quota`` error), keeps its checkpoint and results, and can be resumed after the budget was adjusted
+    or deliberately disabled. It is never retried automatically and never switches provider, model,
+    account, authentication, or billing mode.
+    """
+
+    def __init__(self, decision: dict[str, Any]):
+        super().__init__(decision.get("message") or "Budget does not release the next provider call")
+        self.decision = decision
 
 
 def _budget() -> dict[str, Any] | None:
@@ -216,7 +232,13 @@ class AgentRunState(TypedDict):
 
 
 def ask_json(system: str, user: str) -> dict[str, Any]:
-    """Request one JSON decision through the provider-neutral model call path."""
+    """Request one JSON decision through the provider-neutral model call path.
+
+    Every call is one provider call (L08): it is recorded with its own ``call_id`` when it starts and
+    once when it ends, succeeded or failed, with the usage the provider reported (also for a failed
+    call) and the redacted error. A retry after a temporary failure is a new call on the same
+    provider, model, authentication and account; nothing here ever switches them.
+    """
     metrics = _budget()
     remaining = None
     if metrics is not None:
@@ -225,46 +247,163 @@ def ask_json(system: str, user: str) -> dict[str, Any]:
     provider = get_provider(PROVIDER, PROVIDER_ENDPOINT, PROVIDER_AUTH, PROVIDER_ACCOUNT)
     request = ModelRequest(provider=PROVIDER, model=MODEL, system=system, user=user, options=_model_options(),
                            timeout_seconds=_MODEL_CALL_TIMEOUT_SECONDS, remaining_seconds=remaining)
-    _emit_event("model_activity", status="started", provider=PROVIDER, model=MODEL)
+    call = {"call_id": uuid.uuid4().hex, "provider": PROVIDER, "model": MODEL, **_call_accounting()}
+    # L14: budget check and reservation before every call, retries and resumed runs included.
+    _reserve_call(metrics, call, provider, system, user)
+    _emit_event("model_activity", status="started", **call)
+    started = time.monotonic()
     try:
         response = provider.decide(request)
     except ProviderError as exc:
+        duration_ms = int((time.monotonic() - started) * 1000)
         _remember_thinking(provider, exc.thinking)
-        usage = _record_usage(metrics, exc.usage) if exc.usage is not None else {}
-        _emit_event("model_activity", status="failed", provider=PROVIDER, model=MODEL,
-                    error_kind=exc.kind, error=_short_text(str(exc)), **usage)
+        usage = _record_usage(metrics, exc.usage)
+        error = exc.details()
+        cost = _record_call_end(metrics, call, "failed", duration_ms, usage, error)
+        _emit_event("model_activity", status="failed", **call, duration_ms=duration_ms,
+                    error_kind=exc.kind, error_code=exc.code, error_status=exc.status_code,
+                    error_disposition=exc.disposition, error=_short_text(str(exc)), **_usage_fields(usage),
+                    **_cost_fields(cost))
+        _after_paid_call(call)
         if exc.disposition == "retry":
             _wait_before_retry(metrics, exc)
         raise
+    except Exception as exc:
+        # Not a classified provider failure (e.g. a programming error): the call still counts as failed.
+        _record_call_end(metrics, call, "failed", int((time.monotonic() - started) * 1000), _record_usage(metrics, None),
+                         {"kind": "other", "message": _short_text(redact(f"{type(exc).__name__}: {exc}"))})
+        raise
+    duration_ms = int((time.monotonic() - started) * 1000)
     if metrics is not None:
         metrics["provider_retries"] = 0
-    _emit_event("model_activity", status="completed", provider=PROVIDER, model=MODEL,
-                **_record_usage(metrics, response.usage()))
+    usage = _record_usage(metrics, response.usage())
+    cost = _record_call_end(metrics, call, "succeeded", duration_ms, usage, None)
+    _emit_event("model_activity", status="completed", **call, duration_ms=duration_ms, **_usage_fields(usage),
+                **_cost_fields(cost))
+    _after_paid_call(call)
     _remember_thinking(provider, response.thinking)
     return response.decision
 
 
-def _record_usage(metrics: dict[str, Any] | None, usage: dict[str, int | None]) -> dict[str, Any]:
-    """Add the reported usage to the run totals; unreported values are never counted as zero.
+def _call_accounting() -> dict[str, str]:
+    """Authentication and billing of the run's provider calls (L08); recorded, never switched."""
+    if PROVIDER == DEFAULT_PROVIDER:
+        return {"auth": "none", "billing": "local"}
+    if PROVIDER == "openai" and PROVIDER_AUTH == "chatgpt":
+        return {"auth": "chatgpt", "billing": "chatgpt_plan"}
+    # OpenAI and Anthropic API keys; Anthropic subscription API credits are API billing too (L10).
+    return {"auth": "api_key", "billing": "api"}
 
-    The ``USAGE_PART_KEYS`` (cached, cache creation/read, and reasoning tokens) are parts of the
-    input and output totals and are kept separately, never added to them. Returns the ``model_activity`` usage fields.
+
+def _call_store():
+    """The run's store for per-call records, or None outside an API run (direct CLI use)."""
+    return Store() if os.environ.get("REAPER_API_RUN_ID") else None
+
+
+def _max_output_tokens(provider: Any) -> int | None:
+    """The output limit the request actually enforces (OpenAI ``max_output_tokens``, Anthropic ``max_tokens``)."""
+    try:
+        options = provider.model_options(_model_options())
+    except (ProviderError, AttributeError):
+        return None
+    value = options.get("max_output_tokens", options.get("max_tokens"))
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _reserve_call(metrics: dict[str, Any] | None, call: dict[str, Any], provider: Any, system: str, user: str) -> None:
+    """Record the starting call with its price snapshot and, under an active budget, its reservation (L14).
+
+    Raises ``CostBudgetStop`` when the budget does not release the call, before anything is sent.
     """
-    reported = usage.get("input_tokens") is not None and usage.get("output_tokens") is not None
-    fields: dict[str, Any] = {"input_tokens": usage.get("input_tokens") or 0,
-                              "output_tokens": usage.get("output_tokens") or 0, "usage_reported": reported}
-    for key in USAGE_PART_KEYS:
-        if usage.get(key) is not None:
-            fields[key] = usage[key]
-    if metrics is not None:
-        metrics["input_tokens"] += fields["input_tokens"]
-        metrics["output_tokens"] += fields["output_tokens"]
-        if not reported:
-            metrics["calls_without_usage"] = metrics.get("calls_without_usage", 0) + 1
-        for key in USAGE_PART_KEYS:
-            if key in fields:
-                metrics[key] = (metrics.get(key) or 0) + fields[key]
+    store = _call_store()
+    if store is None:
+        return
+    price, estimate = None, None
+    if call["billing"] == "api":
+        try:
+            price = pricing.find_price(PROVIDER, MODEL, call["billing"])
+        except pricing.PricingError as exc:
+            if metrics is not None:
+                metrics["pricing_error"] = _short_text(str(exc), 300)
+        estimate = pricing.estimate_max_cost(price, pricing.estimate_input_tokens(system, user),
+                                             _max_output_tokens(provider))
+    try:
+        decision = store.reserve_provider_call({**call, "run_id": os.environ["REAPER_API_RUN_ID"]},
+                                               price=price, estimate=estimate)
+    except StorageError as exc:
+        if call["billing"] == "api":
+            # Without the budget record a paid call cannot be released safely.
+            raise CostBudgetStop({"allowed": False, "reason": "budget_storage_unavailable",
+                                  "message": f"Budget could not be checked: {_short_text(str(exc), 300)}"}) from exc
+        # Usage recording never ends a local or plan-funded run; the result reports incomplete usage.
+        if metrics is not None:
+            metrics["usage_recording_error"] = _short_text(str(exc), 300)
+        return
+    if not decision["allowed"]:
+        _emit_event("budget_stop", provider=PROVIDER, model=MODEL, reason=decision["reason"],
+                    scope=decision.get("scope"), message=decision["message"], run_budget=decision.get("run"),
+                    project_budget=decision.get("project"), estimate=decision.get("estimate"))
+        raise CostBudgetStop(decision)
+    if decision.get("reserved_usd") is not None:
+        call["reserved_usd"] = decision["reserved_usd"]
+
+
+def _record_call_end(metrics: dict[str, Any] | None, call: dict[str, Any], status: str, duration_ms: int,
+                     usage: dict[str, int | None], error: dict[str, Any] | None) -> dict[str, Any] | None:
+    store = _call_store()
+    if store is None:
+        return None
+    try:
+        return store.finish_provider_call(call["call_id"], status=status, duration_ms=duration_ms, usage=usage,
+                                          error=error)
+    except StorageError as exc:
+        if metrics is not None:
+            metrics["usage_recording_error"] = _short_text(str(exc), 300)
+        return None
+
+
+def _cost_fields(cost: dict[str, Any] | None) -> dict[str, Any]:
+    """``model_activity`` cost fields (L14): the call's API consumption value and its status."""
+    if not cost:
+        return {}
+    return {"cost_status": cost["status"], "cost_usd": cost["cost_usd"], "cost_reason": cost["reason"]}
+
+
+def _after_paid_call(call: dict[str, Any]) -> None:
+    """After a reserved call: report the budget situation again, since the actual cost may differ from the
+    estimate. A budget that no longer releases a call stops the run before the next provider call."""
+    store = _call_store()
+    if store is None or call.get("reserved_usd") is None:
+        return
+    try:
+        status = store.budget_status(run_id=os.environ["REAPER_API_RUN_ID"])
+    except StorageError:
+        return
+    _emit_event("budget_status", run_budget=status["run"], project_budget=status["project"])
+
+
+def _usage_fields(usage: dict[str, int | None]) -> dict[str, Any]:
+    """``model_activity`` usage fields: only reported values, and whether input and output were reported."""
+    fields: dict[str, Any] = {key: value for key, value in usage.items() if value is not None}
+    fields["usage_reported"] = usage.get("input_tokens") is not None and usage.get("output_tokens") is not None
     return fields
+
+
+def _record_usage(metrics: dict[str, Any] | None, usage: dict[str, int | None] | None) -> dict[str, int | None]:
+    """Add one call's reported usage to this process's totals; unreported values are never counted as zero.
+
+    Returns the unified usage (``providers.normalize_usage``). The part keys (cached, cache
+    creation/read, and reasoning tokens) are contained in the input and output totals and are
+    summed separately, never added to them. ``calls_without_usage`` counts calls without both totals.
+    """
+    usage = normalize_usage(usage)
+    if metrics is not None:
+        for key in USAGE_KEYS:
+            if usage[key] is not None:
+                metrics[key] = (metrics.get(key) or 0) + usage[key]
+        if usage["input_tokens"] is None or usage["output_tokens"] is None:
+            metrics["calls_without_usage"] = metrics.get("calls_without_usage", 0) + 1
+    return usage
 
 
 def _wait_before_retry(metrics: dict[str, Any] | None, exc: ProviderError) -> None:
@@ -284,14 +423,15 @@ def _wait_before_retry(metrics: dict[str, Any] | None, exc: ProviderError) -> No
 
 
 def _run_usage(metrics: dict[str, Any], started: float) -> dict[str, Any]:
-    usage = {"model_calls": metrics["model_calls"], "input_tokens": metrics["input_tokens"],
-             "output_tokens": metrics["output_tokens"]}
-    for key in (*USAGE_PART_KEYS, "calls_without_usage"):
-        if metrics.get(key):
+    """This engine process's usage; the API replaces it with the run-wide record of all processes (L08)."""
+    usage: dict[str, Any] = {"model_calls": metrics["model_calls"], "scope": "process"}
+    for key in (*USAGE_KEYS, "calls_without_usage", "usage_recording_error", "pricing_error"):
+        if metrics.get(key) is not None:
             usage[key] = metrics[key]
     usage["elapsed_seconds"] = round(time.monotonic() - started, 1)
     # How the run's model usage is billed: local, api, or chatgpt_plan (never priced as API usage).
-    usage["billing"] = "local" if PROVIDER == DEFAULT_PROVIDER else "chatgpt_plan" if PROVIDER_AUTH == "chatgpt" else "api"
+    accounting = _call_accounting()
+    usage.update(billing=accounting["billing"], auth=accounting["auth"], provider=PROVIDER, model=MODEL)
     return usage
 
 
@@ -1659,7 +1799,7 @@ def agent_decide(state: AgentRunState) -> dict[str, Any]:
     _LAST_MODEL_RESPONSE.set(None)
     try:
         decision = ask_json(system, prompt)
-    except (RunBudgetExceeded, ProviderTimeout):
+    except (RunBudgetExceeded, ProviderTimeout, CostBudgetStop):
         raise
     except Exception as exc:
         if isinstance(exc, ProviderError) and exc.disposition == "fail":
@@ -1933,8 +2073,7 @@ def run(task: str, workspace: str) -> dict[str, Any]:
     run_id = os.environ.get("REAPER_API_RUN_ID")
     _emit_event("run_started", run_id=run_id, workspace=str(root))
     started = time.monotonic()
-    metrics = {"deadline": started + MAX_WALL_SECONDS,
-               "model_calls": 0, "input_tokens": 0, "output_tokens": 0}
+    metrics = {"deadline": started + MAX_WALL_SECONDS, "model_calls": 0}
     token = _RUN.set(metrics)
     try:
         if os.environ.get("REAPER_RESUME") == "1":
@@ -1980,11 +2119,19 @@ def run(task: str, workspace: str) -> dict[str, Any]:
     except (RunBudgetExceeded, ProviderTimeout) as exc:
         return _complete({"status": "timed_out", "reason": str(exc), "changed_files": [], "checks": [],
                           "usage": _run_usage(metrics, started)}, run_id)
+    except CostBudgetStop as exc:
+        # L14: a controlled stop before the call; the last checkpoint and all earlier results are kept.
+        budget = {key: exc.decision.get(key) for key in ("reason", "scope", "message", "run", "project", "estimate")}
+        return _complete({"status": "budget_exceeded", "reason": str(exc), "budget_stop": budget,
+                          "changed_files": [], "checks": [], "usage": _run_usage(metrics, started)}, run_id)
     except Exception as exc:
+        result = {"status": "failed", "changed_files": [], "checks": [], "usage": _run_usage(metrics, started)}
         if isinstance(exc, ProviderError):
+            # L11: the classified, redacted failure for the GUI and history.
+            result["provider_error"] = exc.details()
             exc = f"{exc.provider} {exc.kind} error: {exc}"
-        return _complete({"status": "failed", "reason": str(exc), "changed_files": [], "checks": [],
-                          "usage": _run_usage(metrics, started)}, run_id)
+        result["reason"] = str(exc)
+        return _complete(result, run_id)
     finally:
         _RUN.reset(token)
 

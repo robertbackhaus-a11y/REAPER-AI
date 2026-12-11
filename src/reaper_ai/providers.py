@@ -191,42 +191,94 @@ class ModelResponse:
     reasoning_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
     cache_read_input_tokens: int | None = None
+    # L14: the cache writes by lifetime (Anthropic 5 minutes / 1 hour, OpenAI 30 minutes / 12 hours).
+    cache_creation_short_input_tokens: int | None = None
+    cache_creation_long_input_tokens: int | None = None
+    # The provider's own total (OpenAI ``total_tokens``); otherwise derived in ``normalize_usage``.
+    total_tokens: int | None = None
 
     def usage(self) -> dict[str, int | None]:
-        return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
-                **{key: getattr(self, key) for key in USAGE_PART_KEYS}}
+        return normalize_usage({key: getattr(self, key) for key in USAGE_KEYS})
 
 
 # Provider-reported parts of the input and output totals, kept separately and never added to them:
-# OpenAI ``cached_input_tokens`` (cached_tokens), Anthropic ``cache_creation_input_tokens`` and
-# ``cache_read_input_tokens``, and ``reasoning_tokens`` (OpenAI reasoning_tokens, Anthropic thinking_tokens).
+# OpenAI ``cached_input_tokens`` (cached_tokens), Anthropic ``cache_read_input_tokens``, cache writes
+# ``cache_creation_input_tokens`` (Anthropic cache_creation_input_tokens, OpenAI cache_write_tokens) with
+# their split by lifetime (``cache_creation_short_input_tokens``: Anthropic 5 minutes, OpenAI 30 minutes;
+# ``cache_creation_long_input_tokens``: Anthropic 1 hour, OpenAI 12 hours; priced differently, L14), and
+# ``reasoning_tokens`` (OpenAI reasoning_tokens, Anthropic thinking_tokens; part of the output).
 USAGE_PART_KEYS = ("cached_input_tokens", "reasoning_tokens", "cache_creation_input_tokens",
-                   "cache_read_input_tokens")
+                   "cache_read_input_tokens", "cache_creation_short_input_tokens",
+                   "cache_creation_long_input_tokens")
+# L08: the unified usage record of one provider call. ``None`` always means "not reported", never zero.
+USAGE_KEYS = ("input_tokens", "output_tokens", "total_tokens", *USAGE_PART_KEYS)
+
+
+def normalize_usage(usage: dict[str, Any] | None) -> dict[str, int | None]:
+    """One provider call's usage in the unified form (L08); unreported values stay ``None``.
+
+    ``input_tokens`` is the total input and ``output_tokens`` the total output for every provider
+    (the providers' ``_usage`` already apply their own semantics). ``total_tokens`` is the provider's
+    reported total or, only when both are reported, their exact sum; it is never estimated. The part
+    keys are contained in the totals and are never added to them.
+    """
+    usage = usage if isinstance(usage, dict) else {}
+    result = {key: _token_count(usage.get(key)) for key in USAGE_KEYS}
+    if result["total_tokens"] is None and result["input_tokens"] is not None and result["output_tokens"] is not None:
+        result["total_tokens"] = result["input_tokens"] + result["output_tokens"]
+    return result
+
+
+# L11: the one provider-independent error classification. Each provider maps its HTTP status codes and
+# documented error codes onto these kinds; the provider's own code is kept in ``ProviderError.code``.
+ERROR_KINDS = {
+    "authentication": "Authentication failed (key or sign-in rejected)",
+    "permission": "Missing permission for the account, organization, or model",
+    "configuration": "Invalid provider configuration (missing credential, parameter, endpoint)",
+    "model_unavailable": "Model not available",
+    "invalid_request": "Request rejected by the provider",
+    "context_overflow": "Input exceeds the model's context window",
+    "rate_limit": "Rate limit (temporary)",
+    "quota": "Quota, usage limit, or billing limit reached",
+    "connection": "Network or connection failure",
+    "timeout": "Timeout",
+    "server": "Temporary provider failure or overload",
+    "invalid_response": "Invalid provider response",
+    "invalid_json": "Model answer is not a valid JSON decision",
+    "incomplete": "Model answer incomplete",
+    "refusal": "Model refused",
+    "other": "Other provider failure",
+}
 
 
 class ProviderError(RuntimeError):
     """A failed model call.
 
-    ``kind`` is configuration, timeout, connection, http, or invalid_response, and for the cloud
-    providers also authentication, permission, model_unavailable, invalid_request, context_overflow,
-    quota, rate_limit, server, incomplete, or refusal (Anthropic also overloaded). ``disposition`` tells the engine what to do:
-    ``observe`` (default, the previous behavior: an invalid decision the next decision sees),
-    ``retry`` (temporary: bounded retries within the run budget), or ``fail`` (end the run).
+    ``kind`` is one of ``ERROR_KINDS``; ``code`` is the provider's own error code or type, if it
+    reported one. ``disposition`` tells the engine what to do: ``observe`` (default, the previous
+    behavior: an invalid decision the next decision sees), ``retry`` (temporary: bounded retries within
+    the run budget, never on another provider, model, account, or authentication), or ``fail`` (end the run).
     """
 
     def __init__(self, provider: str, kind: str, message: str, status_code: int | None = None,
-                 disposition: str = "observe", retry_after: float | None = None):
-        # Provider messages reach events, decision prompts, logs and API responses.
+                 disposition: str = "observe", retry_after: float | None = None, code: str | None = None):
+        # Provider messages reach events, decision prompts, logs, SQLite and API responses.
         super().__init__(redact(message))
         self.provider = provider
-        self.kind = kind
+        self.kind = kind if kind in ERROR_KINDS else "other"
         self.status_code = status_code
         self.disposition = disposition
         self.retry_after = retry_after
+        self.code = redact(str(code))[:100] if code else None
         # Separate thinking text the provider returned before the decision proved invalid.
         self.thinking = ""
         # Token usage the provider reported for a call that still failed (e.g. an incomplete response).
         self.usage: dict[str, int | None] | None = None
+
+    def details(self) -> dict[str, Any]:
+        """The redacted, persistable description of the failure (events, results, provider_calls)."""
+        return {"provider": self.provider, "kind": self.kind, "code": self.code, "status_code": self.status_code,
+                "disposition": self.disposition, "message": str(self)[:500]}
 
 
 class ProviderTimeout(ProviderError):
@@ -245,9 +297,9 @@ def parse_decision(provider: str, raw: Any) -> dict[str, Any]:
     try:
         result = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ProviderError(provider, "invalid_response", str(exc)) from exc
+        raise ProviderError(provider, "invalid_json", f"Model answer is not valid JSON: {exc}") from exc
     if not isinstance(result, dict):
-        raise ProviderError(provider, "invalid_response", "Model response must be a JSON object")
+        raise ProviderError(provider, "invalid_json", "Model response must be a JSON object")
     return result
 
 
@@ -311,10 +363,21 @@ class OllamaProvider:
             except (ValueError, AttributeError):
                 detail = None
             message = detail if isinstance(detail, str) and detail else exc.response.text[:500]
-            return ProviderError(self.provider_id, "http", f"Ollama {action} failed with HTTP {status}: {message}",
-                                 status_code=status)
+            # Ollama reports no error codes; the status and its error text decide. Unlisted failures keep the
+            # previous behavior (an observation the next decision sees).
+            kind, disposition = {401: ("authentication", "fail"), 403: ("permission", "fail"),
+                                 429: ("rate_limit", "retry"), 502: ("server", "retry"),
+                                 503: ("server", "retry"), 504: ("server", "retry")}.get(status, ("other", "observe"))
+            if status == 404 and "not found" in message.lower():
+                kind, disposition = "model_unavailable", "fail"
+            elif status >= 500 and kind == "other":
+                kind = "server"
+            return ProviderError(self.provider_id, kind, f"Ollama {action} failed with HTTP {status}: {message}",
+                                 status_code=status, disposition=disposition,
+                                 retry_after=_retry_after(exc.response))
         if isinstance(exc, httpx.HTTPError):
-            return ProviderError(self.provider_id, "connection", f"Ollama {action} failed: {exc}")
+            # Ollama not reachable: bounded retries with backoff, then the run ends.
+            return ProviderError(self.provider_id, "connection", f"Ollama {action} failed: {exc}", disposition="retry")
         return ProviderError(self.provider_id, "invalid_response", f"Invalid Ollama {action} response: {exc}")
 
     def list_models(self, timeout: float = 5.0) -> list[str]:
@@ -538,7 +601,7 @@ class OpenAIProvider(_CloudProvider):
             return chatgpt_auth.access_token(force_refresh=force, account=self.account)
         except chatgpt_auth.ChatGPTAuthError as exc:
             raise ProviderError(self.provider_id, exc.kind, f"ChatGPT: {exc}",
-                                disposition="retry" if exc.temporary else "fail") from exc
+                                disposition="retry" if exc.temporary else "fail", code="chatgpt_sign_in") from exc
 
     def _headers(self) -> dict[str, str]:
         token = self._access_token() if self.auth_method == "chatgpt" else self._key()
@@ -586,9 +649,9 @@ class OpenAIProvider(_CloudProvider):
         elif status in (408, 409) or status >= 500:
             kind, disposition = "server", "retry"
         else:
-            kind, disposition = "http", "fail"
+            kind, disposition = "other", "fail"
         return ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
-                             retry_after=_retry_after(response))
+                             retry_after=_retry_after(response), code=code or error_type or None)
 
     @staticmethod
     def _chatgpt_hint(kind: str) -> str:
@@ -642,9 +705,17 @@ class OpenAIProvider(_CloudProvider):
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
         input_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
         output_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+        writes = (input_details.get("cache_write_tokens_details")
+                  if isinstance(input_details.get("cache_write_tokens_details"), dict) else {})
+        # input_tokens contains cached_tokens (billed reads) and cache_write_tokens (GPT-5.6 and later; split
+        # into ttl_30m_tokens and ttl_12h_tokens); output_tokens contains reasoning_tokens (L14 pre-check).
         return {"input_tokens": _token_count(usage.get("input_tokens")),
                 "output_tokens": _token_count(usage.get("output_tokens")),
+                "total_tokens": _token_count(usage.get("total_tokens")),
                 "cached_input_tokens": _token_count(input_details.get("cached_tokens")),
+                "cache_creation_input_tokens": _token_count(input_details.get("cache_write_tokens")),
+                "cache_creation_short_input_tokens": _token_count(writes.get("ttl_30m_tokens")),
+                "cache_creation_long_input_tokens": _token_count(writes.get("ttl_12h_tokens")),
                 "reasoning_tokens": _token_count(output_details.get("reasoning_tokens"))}
 
     def request_body(self, request: ModelRequest) -> dict[str, Any]:
@@ -685,8 +756,9 @@ class OpenAIProvider(_CloudProvider):
                     refusals.append(str(part.get("refusal", "")))
         return texts, refusals
 
-    def _failure(self, kind: str, message: str, usage: dict | None, disposition: str = "observe") -> ProviderError:
-        error = ProviderError(self.provider_id, kind, message, disposition=disposition)
+    def _failure(self, kind: str, message: str, usage: dict | None, disposition: str = "observe",
+                 code: str | None = None) -> ProviderError:
+        error = ProviderError(self.provider_id, kind, message, disposition=disposition, code=code)
         error.usage = usage
         return error
 
@@ -695,17 +767,18 @@ class OpenAIProvider(_CloudProvider):
         error = error if isinstance(error, dict) else {}
         code = str(error.get("code") or "")
         kind, disposition = {"rate_limit_exceeded": ("rate_limit", "retry"), "server_error": ("server", "retry"),
-                             **self._CHATGPT_CODES}.get(code, ("http", "fail"))
+                             "insufficient_quota": ("quota", "fail"),
+                             **self._CHATGPT_CODES}.get(code, ("other", "fail"))
         message = f"OpenAI response failed ({code or 'unknown'}): {error.get('message', '')}"
         if code in self._CHATGPT_CODES:
             message += self._chatgpt_hint(kind)
-        return self._failure(kind, message, usage, disposition)
+        return self._failure(kind, message, usage, disposition, code or None)
 
     def _incomplete(self, payload: dict, usage: dict | None) -> ProviderError:
         details = payload.get("incomplete_details") if isinstance(payload.get("incomplete_details"), dict) else {}
         reason = str(details.get("reason") or "unknown")
         return self._failure("refusal" if reason == "content_filter" else "incomplete",
-                             f"OpenAI response incomplete: {reason}", usage)
+                             f"OpenAI response incomplete: {reason}", usage, code=reason)
 
     def _decision(self, request: ModelRequest, payload: dict, usage: dict, text: str) -> ModelResponse:
         texts, refusals = self._output(payload)
@@ -909,16 +982,15 @@ class AnthropicProvider(_CloudProvider):
             kind, disposition = "invalid_request", "fail"
         elif status == 429:
             kind, disposition = "rate_limit", "retry"
-        elif status == 529 or error_type == "overloaded_error":
-            kind, disposition = "overloaded", "retry"
-        elif status in (408, 409) or status >= 500:
+        elif status == 529 or error_type == "overloaded_error" or status in (408, 409) or status >= 500:
+            # Overload (529, overloaded_error) is a temporary provider failure; its code stays in ``code``.
             kind, disposition = "server", "retry"
         else:
-            kind, disposition = "http", "fail"
+            kind, disposition = "other", "fail"
         if disposition == "retry" and response.headers.get("x-should-retry", "").lower() == "false":
             disposition = "fail"
         return ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
-                             retry_after=_retry_after(response))
+                             retry_after=_retry_after(response), code=code or error_type or None)
 
     def list_models(self, timeout: float = 10.0) -> list[str]:
         """Model IDs the key can use (``GET /v1/models``, active and deprecated models, all pages).
@@ -980,9 +1052,13 @@ class AnthropicProvider(_CloudProvider):
         uncached = _token_count(usage.get("input_tokens"))
         creation = _token_count(usage.get("cache_creation_input_tokens"))
         read = _token_count(usage.get("cache_read_input_tokens"))
+        # cache_creation_input_tokens is the sum of cache_creation.ephemeral_5m/1h_input_tokens (L14 pricing).
+        lifetimes = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
         return {"input_tokens": None if uncached is None else uncached + (creation or 0) + (read or 0),
                 "output_tokens": _token_count(usage.get("output_tokens")),
                 "cache_creation_input_tokens": creation, "cache_read_input_tokens": read,
+                "cache_creation_short_input_tokens": _token_count(lifetimes.get("ephemeral_5m_input_tokens")),
+                "cache_creation_long_input_tokens": _token_count(lifetimes.get("ephemeral_1h_input_tokens")),
                 "reasoning_tokens": _token_count(details.get("thinking_tokens"))}
 
     def request_body(self, request: ModelRequest) -> dict[str, Any]:
@@ -1019,7 +1095,8 @@ class AnthropicProvider(_CloudProvider):
         thinking = "\n\n".join(item for item in thoughts if item)
 
         def failure(kind: str, message: str, disposition: str = "observe") -> ProviderError:
-            error = ProviderError(self.provider_id, kind, message, disposition=disposition)
+            error = ProviderError(self.provider_id, kind, message, disposition=disposition,
+                                  code=str(payload.get("stop_reason") or "") or None)
             error.usage, error.thinking = usage, thinking
             return error
 

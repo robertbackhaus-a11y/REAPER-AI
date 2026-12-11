@@ -12,7 +12,10 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from decimal import Decimal
 from typing import Any
+
+from reaper_ai import pricing
 
 
 class StorageError(RuntimeError):
@@ -23,6 +26,18 @@ _MAX_EVENT_BYTES = 32_000
 _CHECKPOINT_VERSION = 1
 _PROJECT_MIGRATION_KEY = "project_core_v1"
 _REPOSITORY_INDEX_MIGRATION_KEY = "repository_index_v1"
+# L08: when per-call usage recording started; runs started earlier have no complete call records.
+_PROVIDER_CALLS_MIGRATION_KEY = "provider_calls_v1"
+# Unified usage of one provider call (providers.USAGE_KEYS); NULL means "not reported", never zero.
+USAGE_COLUMNS = ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens", "reasoning_tokens",
+                 "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation_short_input_tokens",
+                 "cache_creation_long_input_tokens")
+PROVIDER_CALL_STATUSES = ("started", "succeeded", "failed", "interrupted")
+# L14: a call that ended without a recorded outcome has an unknown API consumption value (never zero).
+_INTERRUPTED_COST = ("cost_status = CASE WHEN billing = 'api' THEN 'unknown' ELSE 'not_applicable' END, "
+                     "cost_reason = CASE WHEN billing = 'api' THEN 'interrupted' ELSE billing END")
+# Dimensions usage can be grouped by (L08); "task" is the project task whose conversation holds the run.
+USAGE_DIMENSIONS = ("provider", "model", "auth", "billing", "run_id", "task_id")
 _DEFAULT_MODEL = "qwen3.8-q5:latest"
 _DEFAULT_MODEL_OPTIONS = {"temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16_384}
 # "coding" projects own a workspace; "chat" projects are general conversations
@@ -239,6 +254,46 @@ class Store:
                 endpoint TEXT,
                 updated_at TEXT NOT NULL
             );
+            -- L08: one row per provider call, written by the engine when the call starts and once when it
+            -- ends, so usage survives engine and API restarts and every recovery. The call_id key makes
+            -- recording idempotent; a re-executed call after recovery is a new call with its own row.
+            -- Token columns are NULL when the provider reported nothing. Never credentials or bodies.
+            CREATE TABLE IF NOT EXISTS provider_calls (
+                call_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                billing TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('started', 'succeeded', 'failed', 'interrupted')),
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                duration_ms INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                total_tokens INTEGER,
+                cached_input_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                error_kind TEXT,
+                error_code TEXT,
+                error_status INTEGER,
+                error_message TEXT
+            );
+            CREATE INDEX IF NOT EXISTS provider_calls_run ON provider_calls(run_id, started_at);
+            -- L14: every change of a run or project budget, for traceability. Amounts are USD decimal strings.
+            CREATE TABLE IF NOT EXISTS budget_changes (
+                change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT,
+                run_id TEXT,
+                budget TEXT NOT NULL CHECK (budget IN ('project', 'run_default', 'run')),
+                old_limit_usd TEXT,
+                new_limit_usd TEXT,
+                scope_since TEXT,
+                changed_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS budget_changes_project ON budget_changes(project_id, change_id);
             """
         )
         Store._add_column(connection, "conversations", "project_id", "TEXT")
@@ -271,12 +326,28 @@ class Store:
         # Non-secret provider registration (L09: Sign in with ChatGPT host ID, issued client ID,
         # account and granted scopes). Tokens are never stored here.
         Store._add_column(connection, "provider_settings", "settings_json", "TEXT")
+        # L14 (additive): the cache-write split priced per lifetime, the price entry applied to the call
+        # (snapshot; later price changes never alter it), the API consumption value as an exact USD decimal
+        # string, its status (calculated, unknown, not_applicable; NULL = before L14 or still open), the reason
+        # for an unknown value, and the estimated maximum reserved against an active budget.
+        for column in ("cache_creation_short_input_tokens", "cache_creation_long_input_tokens"):
+            Store._add_column(connection, "provider_calls", column, "INTEGER")
+        for column in ("price_json", "cost_usd", "cost_status", "cost_reason", "reserved_usd"):
+            Store._add_column(connection, "provider_calls", column, "TEXT")
+        # L14 budgets in USD (NULL = disabled): the run budget each new run of the project receives, the
+        # cumulative project budget and the start of its scope, and the budget recorded with each run.
+        Store._add_column(connection, "projects", "run_budget_usd", "TEXT")
+        Store._add_column(connection, "projects", "project_budget_usd", "TEXT")
+        Store._add_column(connection, "projects", "project_budget_since", "TEXT")
+        Store._add_column(connection, "runs", "budget_usd", "TEXT")
         connection.execute("CREATE INDEX IF NOT EXISTS conversations_project_updated ON conversations(project_id, updated_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS runs_project_started ON runs(project_id, started_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS durable_memory_project_created ON durable_memory(project_id, created_at DESC)")
         Store._migrate_project_core(connection)
         connection.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES(?, ?)",
                            (_REPOSITORY_INDEX_MIGRATION_KEY, utc_now()))
+        connection.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES(?, ?)",
+                           (_PROVIDER_CALLS_MIGRATION_KEY, utc_now()))
 
     @staticmethod
     def _add_column(connection: sqlite3.Connection, table: str, column: str, definition: str) -> None:
@@ -1095,7 +1166,7 @@ class Store:
             "model_options_json": self._json(entry.get("model_options")) if entry.get("model_options") is not None else None,
             "provider": entry.get("provider") or "ollama", "provider_endpoint": entry.get("provider_endpoint"),
             "provider_auth": entry.get("provider_auth"), "provider_account": entry.get("provider_account"),
-            "project_system_prompt": entry.get("project_system_prompt"),
+            "project_system_prompt": entry.get("project_system_prompt"), "budget_usd": entry.get("budget_usd"),
             "timeout_seconds": entry.get("timeout", 660), "status": entry["status"],
             "started_at": entry["started_at"], "finished_at": entry.get("finished_at"),
             "exit_code": entry.get("exit_code"), "result_json": self._json(entry.get("result")) if entry.get("result") is not None else None,
@@ -1103,9 +1174,9 @@ class Store:
         try:
             with self._connect() as connection:
                 connection.execute(
-                    "INSERT INTO runs(run_id, conversation_id, project_id, workspace, model, model_options_json, provider, provider_endpoint, provider_auth, provider_account, project_system_prompt, task, timeout_seconds, status, "
+                    "INSERT INTO runs(run_id, conversation_id, project_id, workspace, model, model_options_json, provider, provider_endpoint, provider_auth, provider_account, project_system_prompt, budget_usd, task, timeout_seconds, status, "
                     "started_at, finished_at, exit_code, result_json) VALUES(:run_id, :conversation_id, :project_id, :workspace, "
-                    ":model, :model_options_json, :provider, :provider_endpoint, :provider_auth, :provider_account, :project_system_prompt, :task, :timeout_seconds, :status, :started_at, :finished_at, :exit_code, :result_json)",
+                    ":model, :model_options_json, :provider, :provider_endpoint, :provider_auth, :provider_account, :project_system_prompt, :budget_usd, :task, :timeout_seconds, :status, :started_at, :finished_at, :exit_code, :result_json)",
                     values,
                 )
         except sqlite3.Error as exc:
@@ -1127,6 +1198,14 @@ class Store:
                 )
         except sqlite3.Error as exc:
             raise StorageError(f"Could not save completed run: {exc}") from exc
+
+    def set_run_result(self, run_id: str, result: Any) -> None:
+        try:
+            with self._connect() as connection:
+                connection.execute("UPDATE runs SET result_json = ? WHERE run_id = ?",
+                                   (self._json(result) if result is not None else None, run_id))
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not save run result: {exc}") from exc
 
     def record_event(self, run_id: str, sequence: int, event: dict) -> None:
         kind = event.get("type") if isinstance(event.get("type"), str) else "unknown"
@@ -1233,6 +1312,11 @@ class Store:
                     "result_json = COALESCE(result_json, ?) WHERE status IN ('running', 'cancelling')",
                     (now, self._json({"status": "interrupted", "reason": "API restarted before terminal result"})),
                 )
+                # Calls of the stopped processes ended without a recorded outcome.
+                connection.execute(
+                    f"UPDATE provider_calls SET status = 'interrupted', finished_at = ?, {_INTERRUPTED_COST} "
+                    f"WHERE status = 'started' AND run_id IN ({', '.join('?' for _ in ids)})", (now, *ids),
+                )
         except sqlite3.Error as exc:
             raise StorageError(f"Could not mark interrupted runs: {exc}") from exc
         return ids
@@ -1307,6 +1391,297 @@ class Store:
             raise StorageError(f"Could not load run events: {exc}") from exc
         return int(row["last"])
 
+    # L08 usage accounting -------------------------------------------------------------------
+
+    def start_provider_call(self, call: dict) -> None:
+        """Record a provider call when it starts; a repeated record of the same call_id changes nothing."""
+        values = {key: call.get(key) for key in ("call_id", "run_id", "provider", "model", "auth", "billing")}
+        values["started_at"] = call.get("started_at") or utc_now()
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO provider_calls(call_id, run_id, provider, model, auth, billing, status, "
+                    "started_at) VALUES(:call_id, :run_id, :provider, :model, :auth, :billing, 'started', :started_at)",
+                    values,
+                )
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not record provider call: {exc}") from exc
+
+    def finish_provider_call(self, call_id: str, *, status: str, duration_ms: int | None,
+                             usage: dict | None, error: dict | None = None) -> dict | None:
+        """Record a call's outcome exactly once; a later record of the same call is ignored (no double count).
+
+        L14: the API consumption value is calculated from the reported usage and the price snapshot stored
+        when the call started. Returns the cost record, or None when the outcome was already recorded.
+        """
+        if status not in ("succeeded", "failed"):
+            raise StorageError(f"Invalid provider call status: {status}")
+        usage = usage if isinstance(usage, dict) else {}
+        error = error if isinstance(error, dict) else {}
+        values = {key: usage.get(key) if isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+                  and usage.get(key) >= 0 else None for key in USAGE_COLUMNS}
+        values.update(call_id=call_id, status=status, finished_at=utc_now(), duration_ms=duration_ms,
+                      error_kind=error.get("kind"), error_code=error.get("code"), error_status=error.get("status_code"),
+                      # Already redacted by ProviderError; bounded, never a raw response body.
+                      error_message=str(error["message"])[:500] if error.get("message") else None)
+        try:
+            with self._connect() as connection:
+                row = connection.execute("SELECT provider, billing, price_json FROM provider_calls "
+                                         "WHERE call_id = ? AND status = 'started'", (call_id,)).fetchone()
+                if row is None:
+                    return None
+                cost = pricing.call_cost(row["provider"], row["billing"], values, self._decoded(row["price_json"]))
+                values.update(cost_status=cost["status"], cost_usd=cost["cost_usd"], cost_reason=cost["reason"])
+                assignments = ", ".join(f"{key} = :{key}" for key in values if key != "call_id")
+                cursor = connection.execute(
+                    f"UPDATE provider_calls SET {assignments} WHERE call_id = :call_id AND status = 'started'", values)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not record provider call result: {exc}") from exc
+        return cost if cursor.rowcount == 1 else None
+
+    def interrupt_provider_calls(self, run_id: str) -> int:
+        """After a run's process ended: its calls still 'started' never finished (cancel, kill, crash)."""
+        try:
+            with self._connect() as connection:
+                return connection.execute(
+                    f"UPDATE provider_calls SET status = 'interrupted', finished_at = ?, {_INTERRUPTED_COST} "
+                    "WHERE run_id = ? AND status = 'started'", (utc_now(), run_id)).rowcount
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not close provider calls: {exc}") from exc
+
+    # L14 cost and budget management -----------------------------------------------------------
+
+    @staticmethod
+    def _budget_limits(connection: sqlite3.Connection, run_id: str) -> dict:
+        row = connection.execute(
+            "SELECT r.budget_usd, r.project_id, p.project_budget_usd, p.project_budget_since FROM runs AS r "
+            "LEFT JOIN projects AS p ON p.project_id = r.project_id WHERE r.run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise StorageError("Run does not exist")
+        return dict(row)
+
+    @staticmethod
+    def _scope_calls(connection: sqlite3.Connection, scope: str, key: str, since: str | None = None) -> list[dict]:
+        if scope == "run":
+            rows = connection.execute("SELECT * FROM provider_calls WHERE run_id = ?", (key,)).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT c.* FROM provider_calls AS c JOIN runs AS r ON r.run_id = c.run_id "
+                "WHERE r.project_id = ? AND c.started_at >= ?", (key, since or "")).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _budget_scope(limit: str | None, calls: list[dict], since: str | None = None) -> dict:
+        """What a budget has used: calculated values, open reservations, and the reserved estimate of calls
+        whose value stayed unknown (failed without usage, interrupted). A paid call of unknown value without
+        a reservation makes the budget impossible to evaluate safely (``unbounded_calls``)."""
+        spend = budget_spend(calls)
+        used = spend["calculated"] + spend["reserved_open"] + spend["reserved_uncertain"]
+        result = {"limit_usd": limit, "active": limit is not None, "since": since,
+                  "calculated_usd": pricing.format_amount(spend["calculated"]),
+                  "reserved_open_usd": pricing.format_amount(spend["reserved_open"]),
+                  "reserved_uncertain_usd": pricing.format_amount(spend["reserved_uncertain"]),
+                  "used_usd": pricing.format_amount(used), "unknown_calls": spend["unknown_calls"],
+                  "unbounded_calls": spend["unbounded_calls"], "remaining_usd": None}
+        if limit is not None:
+            result["remaining_usd"] = pricing.format_amount(Decimal(limit) - used)
+        return result
+
+    def reserve_provider_call(self, call: dict, *, price: dict | None, estimate: dict | None) -> dict:
+        """Check the run and project budgets and record the starting call in one atomic transaction.
+
+        ``BEGIN IMMEDIATE`` takes SQLite's write lock before reading, so concurrent engine processes (parallel
+        runs of one project) check and reserve one after another and never both claim the same remaining
+        budget. The transaction ends before the network call. A refused call is not recorded: it never
+        reached the provider. Without an active budget, or for local and plan billing, the call is recorded
+        as before (L08), with its price snapshot.
+        """
+        values = {key: call.get(key) for key in ("call_id", "run_id", "provider", "model", "auth", "billing")}
+        values["started_at"] = call.get("started_at") or utc_now()
+        values["price_json"] = self._json(price) if price is not None else None
+        values["cost_status"] = None if values["billing"] == "api" else "not_applicable"
+        values["cost_reason"] = None if values["billing"] == "api" else values["billing"]
+        values["reserved_usd"] = None
+        decision: dict[str, Any] = {"allowed": True, "reason": None, "message": None}
+        try:
+            with self._connect() as connection:
+                connection.commit()
+                connection.execute("BEGIN IMMEDIATE")
+                limits = self._budget_limits(connection, values["run_id"])
+                run_scope = self._budget_scope(limits["budget_usd"], self._scope_calls(connection, "run", values["run_id"]))
+                project_scope = None
+                if limits["project_id"]:
+                    project_scope = self._budget_scope(
+                        limits["project_budget_usd"],
+                        self._scope_calls(connection, "project", limits["project_id"], limits["project_budget_since"])
+                        if limits["project_budget_usd"] is not None else [], limits["project_budget_since"])
+                decision.update(run=run_scope, project=project_scope, estimate=estimate)
+                active = [(name, scope) for name, scope in (("run", run_scope), ("project", project_scope))
+                          if scope is not None and scope["active"]]
+                if values["billing"] == "api" and active:
+                    refusal = _budget_refusal(active, estimate, values["model"])
+                    if refusal is not None:
+                        decision.update(allowed=False, **refusal)
+                        return decision
+                    values["reserved_usd"] = estimate["estimate_usd"]
+                connection.execute(
+                    "INSERT OR IGNORE INTO provider_calls(call_id, run_id, provider, model, auth, billing, status, "
+                    "started_at, price_json, cost_status, cost_reason, reserved_usd) VALUES(:call_id, :run_id, "
+                    ":provider, :model, :auth, :billing, 'started', :started_at, :price_json, :cost_status, "
+                    ":cost_reason, :reserved_usd)", values)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not check the budget or record the provider call: {exc}") from exc
+        decision["reserved_usd"] = values["reserved_usd"]
+        return decision
+
+    def budget_status(self, *, run_id: str | None = None, project_id: str | None = None) -> dict:
+        """The budgets of a run (and its project) or of a project, with what they have used so far."""
+        try:
+            with self._connect() as connection:
+                if run_id is not None:
+                    limits = self._budget_limits(connection, run_id)
+                    project_id = limits["project_id"]
+                    run_scope = self._budget_scope(limits["budget_usd"], self._scope_calls(connection, "run", run_id))
+                else:
+                    run_scope = None
+                project = connection.execute(
+                    "SELECT run_budget_usd, project_budget_usd, project_budget_since FROM projects WHERE project_id = ?",
+                    (project_id,)).fetchone() if project_id else None
+                project_scope = None
+                if project is not None:
+                    limit, since = project["project_budget_usd"], project["project_budget_since"]
+                    calls = self._scope_calls(connection, "project", project_id, since) if limit is not None else []
+                    project_scope = {**self._budget_scope(limit, calls, since),
+                                     "run_budget_default_usd": project["run_budget_usd"]}
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not load budgets: {exc}") from exc
+        return {"currency": pricing.CURRENCY, "run": run_scope, "project": project_scope,
+                "estimates_only": True}
+
+    def set_project_budget(self, project_id: str, *, run_budget_usd: str | None,
+                           project_budget_usd: str | None) -> dict:
+        """Set or disable the default run budget and the project budget, recording every change.
+
+        Enabling the project budget starts its scope now: earlier costs stay visible but are not counted.
+        Changing an enabled limit keeps the scope; disabling it ends the scope. Nothing resets automatically.
+        """
+        now = utc_now()
+        try:
+            with self._connect() as connection:
+                connection.commit()
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute("SELECT run_budget_usd, project_budget_usd, project_budget_since "
+                                         "FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+                if row is None:
+                    raise StorageError("Project does not exist")
+                since = row["project_budget_since"]
+                if project_budget_usd is None:
+                    since = None
+                elif row["project_budget_usd"] is None:
+                    since = now
+                connection.execute("UPDATE projects SET run_budget_usd = ?, project_budget_usd = ?, "
+                                   "project_budget_since = ? WHERE project_id = ?",
+                                   (run_budget_usd, project_budget_usd, since, project_id))
+                for budget, old, new in (("run_default", row["run_budget_usd"], run_budget_usd),
+                                         ("project", row["project_budget_usd"], project_budget_usd)):
+                    if old != new or (budget == "project" and since != row["project_budget_since"]):
+                        connection.execute(
+                            "INSERT INTO budget_changes(project_id, budget, old_limit_usd, new_limit_usd, scope_since, "
+                            "changed_at) VALUES(?, ?, ?, ?, ?, ?)",
+                            (project_id, budget, old, new, since if budget == "project" else None, now))
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not save budget: {exc}") from exc
+        return {"run_budget_usd": run_budget_usd, "project_budget_usd": project_budget_usd,
+                "project_budget_since": since}
+
+    def set_run_budget(self, run_id: str, budget_usd: str | None) -> None:
+        """Adjust or disable one run's budget (e.g. before resuming a run stopped by its budget)."""
+        try:
+            with self._connect() as connection:
+                row = connection.execute("SELECT budget_usd, project_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                if row is None:
+                    raise StorageError("Run does not exist")
+                connection.execute("UPDATE runs SET budget_usd = ? WHERE run_id = ?", (budget_usd, run_id))
+                if row["budget_usd"] != budget_usd:
+                    connection.execute(
+                        "INSERT INTO budget_changes(project_id, run_id, budget, old_limit_usd, new_limit_usd, changed_at) "
+                        "VALUES(?, ?, 'run', ?, ?, ?)", (row["project_id"], run_id, row["budget_usd"], budget_usd, utc_now()))
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not save run budget: {exc}") from exc
+
+    def list_budget_changes(self, project_id: str, limit: int = 50) -> list[dict]:
+        try:
+            with self._connect() as connection:
+                rows = connection.execute("SELECT * FROM budget_changes WHERE project_id = ? ORDER BY change_id DESC "
+                                          "LIMIT ?", (project_id, limit)).fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not load budget changes: {exc}") from exc
+        return [dict(row) for row in rows]
+
+    def list_provider_calls(self, run_id: str) -> list[dict]:
+        try:
+            with self._connect() as connection:
+                rows = connection.execute("SELECT * FROM provider_calls WHERE run_id = ? ORDER BY started_at, rowid",
+                                          (run_id,)).fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not load provider calls: {exc}") from exc
+        return [dict(row) for row in rows]
+
+    def usage_summary(self, *, run_id: str | None = None, project_id: str | None = None,
+                      task_id: str | None = None, group_by: tuple[str, ...] = ()) -> dict:
+        """Aggregated provider usage of one run, one task (all its attempts), or one project.
+
+        Only recorded values are summed. ``reported_calls`` tells for how many calls a value was
+        reported; ``complete`` is false when any call lacks input or output tokens, when calls are
+        still open or interrupted, or when a run started before per-call recording (``legacy_runs``),
+        so a known sum is never mistaken for the whole usage.
+        """
+        unknown = [dimension for dimension in group_by if dimension not in USAGE_DIMENSIONS]
+        if unknown or sum(value is not None for value in (run_id, project_id, task_id)) != 1:
+            raise StorageError("Usage summary needs exactly one of run_id, project_id, task_id and known dimensions")
+        task_join = ("LEFT JOIN project_tasks AS t ON t.conversation_id = r.conversation_id "
+                     "AND r.conversation_id IS NOT NULL")
+        if run_id is not None:
+            where, params = "r.run_id = ?", (run_id,)
+        elif task_id is not None:
+            where, params = "t.task_id = ?", (task_id,)
+        else:
+            where, params = "r.project_id = ?", (project_id,)
+        try:
+            with self._connect() as connection:
+                since = connection.execute("SELECT value FROM schema_meta WHERE key = ?",
+                                           (_PROVIDER_CALLS_MIGRATION_KEY,)).fetchone()["value"]
+                runs = connection.execute(f"SELECT r.run_id, r.started_at, r.provider, r.provider_auth FROM runs AS r "
+                                          f"{task_join} WHERE {where}", params).fetchall()
+                calls = connection.execute(
+                    f"SELECT c.*, t.task_id FROM provider_calls AS c JOIN runs AS r ON r.run_id = c.run_id "
+                    f"{task_join} WHERE {where} ORDER BY c.started_at, c.rowid", params).fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not load usage: {exc}") from exc
+        calls = [dict(row) for row in calls]
+        summary = summarize_calls(calls)
+        legacy = sorted(row["run_id"] for row in runs if row["started_at"] < since)
+        summary["runs"] = len(runs)
+        summary["legacy_runs"] = len(legacy)
+        if legacy:
+            summary["complete"] = False
+        # A cloud API run from before per-call recording has costs that were never recorded: the cost sum
+        # must not claim to be complete (local and ChatGPT-plan runs have no API costs).
+        legacy_paid = sum(row["started_at"] < since and row["provider"] in ("openai", "anthropic")
+                          and row["provider_auth"] != "chatgpt" for row in runs)
+        if legacy_paid:
+            cost = summary["cost"]
+            cost.update(legacy_api_runs=legacy_paid, complete=False,
+                        status="incomplete" if cost["calculated_calls"] else "unknown")
+        groups: dict[tuple, list[dict]] = {}
+        for call in calls:
+            groups.setdefault(tuple(call.get(dimension) for dimension in group_by), []).append(call)
+        if group_by:
+            summary["groups"] = [{"key": dict(zip(group_by, key)), **summarize_calls(items)}
+                                 for key, items in groups.items()]
+        summary["recorded_since"] = since
+        return summary
+
     def list_stage_results(self, run_id: str) -> list[dict]:
         try:
             with self._connect() as connection:
@@ -1317,3 +1692,127 @@ class Store:
         except sqlite3.Error as exc:
             raise StorageError(f"Could not load stage results: {exc}") from exc
         return [{**dict(row), "result": self._decoded(row["result_json"])} for row in rows]
+
+
+def summarize_calls(calls: list[dict]) -> dict:
+    """Sum the recorded usage of provider calls without turning an unreported value into zero (L08)."""
+    statuses = {status: sum(call.get("status") == status for call in calls) for status in PROVIDER_CALL_STATUSES}
+    tokens: dict[str, int | None] = {}
+    reported: dict[str, int] = {}
+    for key in USAGE_COLUMNS:
+        values = [call[key] for call in calls if isinstance(call.get(key), int)]
+        tokens[key] = sum(values) if values else None
+        reported[key] = len(values)
+    with_usage = sum(isinstance(call.get("input_tokens"), int) and isinstance(call.get("output_tokens"), int)
+                     for call in calls)
+    durations = [call["duration_ms"] for call in calls if isinstance(call.get("duration_ms"), int)]
+    errors: dict[str, int] = {}
+    for call in calls:
+        if call.get("error_kind"):
+            errors[call["error_kind"]] = errors.get(call["error_kind"], 0) + 1
+    return {"calls": len(calls), "succeeded": statuses["succeeded"], "failed": statuses["failed"],
+            "interrupted": statuses["interrupted"], "in_progress": statuses["started"],
+            "tokens": tokens, "reported_calls": reported, "calls_without_usage": len(calls) - with_usage,
+            "complete": with_usage == len(calls) and not statuses["started"] and not statuses["interrupted"],
+            "duration_seconds": round(sum(durations) / 1000, 3) if durations else None,
+            "error_kinds": errors, "cost": summarize_costs(calls)}
+
+
+def summarize_costs(calls: list[dict]) -> dict:
+    """The API consumption value of provider calls (L14): only calculated values are summed.
+
+    ``unknown_calls`` (API calls whose value cannot be determined: no price, missing usage, interrupted, or
+    recorded before L14 without a price snapshot) are counted, never valued as zero, and make the sum
+    incomplete. Local and plan calls are ``not_applicable_calls``: no external API fees.
+    """
+    total, calculated, unknown, not_applicable, open_calls = Decimal(0), 0, 0, 0, 0
+    reasons: dict[str, int] = {}
+    for call in calls:
+        status = call.get("cost_status")
+        if status == "calculated":
+            calculated += 1
+            total += Decimal(call["cost_usd"])
+        elif status == "not_applicable" or (status is None and call.get("billing") in ("local", "chatgpt_plan")):
+            not_applicable += 1
+        elif status is None and call.get("status") == "started":
+            open_calls += 1
+        else:
+            unknown += 1
+            reason = call.get("cost_reason") or "no_price_snapshot"
+            reasons[reason] = reasons.get(reason, 0) + 1
+    spend = budget_spend(calls)
+    return {"currency": pricing.CURRENCY, "calculated_usd": pricing.format_amount(total) if calculated else None,
+            "calculated_calls": calculated, "unknown_calls": unknown, "not_applicable_calls": not_applicable,
+            "open_calls": open_calls, "unknown_reasons": reasons,
+            "reserved_open_usd": pricing.format_amount(spend["reserved_open"]) if spend["reserved_open"] else None,
+            "reserved_uncertain_usd": (pricing.format_amount(spend["reserved_uncertain"])
+                                       if spend["reserved_uncertain"] else None),
+            "complete": unknown == 0 and open_calls == 0,
+            "status": ("not_applicable" if calls and not_applicable == len(calls) else
+                       "calculated" if calculated and unknown == 0 and open_calls == 0 else
+                       "incomplete" if calculated else "unknown" if unknown or open_calls else "none")}
+
+
+def budget_spend(calls: list[dict]) -> dict:
+    """What API calls count against a budget: calculated values, the reservations of open calls, and the
+    reserved estimate of calls whose value stayed unknown (never zero, never silently released)."""
+    spend = {"calculated": Decimal(0), "reserved_open": Decimal(0), "reserved_uncertain": Decimal(0),
+             "unknown_calls": 0, "unbounded_calls": 0}
+    for call in calls:
+        if call.get("billing") != "api":
+            continue
+        if call.get("cost_status") == "calculated":
+            spend["calculated"] += Decimal(call["cost_usd"])
+            continue
+        reserved = Decimal(call["reserved_usd"]) if call.get("reserved_usd") else None
+        if call.get("status") != "started":
+            spend["unknown_calls"] += 1
+        if reserved is None:
+            spend["unbounded_calls"] += 1
+        else:
+            spend["reserved_open" if call.get("status") == "started" else "reserved_uncertain"] += reserved
+    return spend
+
+
+def _budget_refusal(active: list[tuple[str, dict]], estimate: dict | None, model: str) -> dict | None:
+    """Why a paid call may not start under the active budgets, or None when every budget allows it."""
+    names = {"run": "Run-Budget", "project": "Projektbudget"}
+    if not estimate or estimate.get("estimate_usd") is None:
+        reason = (estimate or {}).get("reason") or "no_estimate"
+        message = {"no_price": f"Kein lokal hinterlegter Preis für das Modell {model}: die Kosten sind nicht bewertbar.",
+                   "max_output_unknown": "Keine maximale Output-Token-Anzahl festgelegt (OpenAI: max_output_tokens): "
+                                         "die maximalen Kosten des Aufrufs sind nicht abschätzbar."}.get(
+            reason, "Die maximalen Kosten des Aufrufs sind nicht abschätzbar.")
+        return {"reason": f"estimate_{reason}", "scope": active[0][0], "message": message}
+    for name, scope in active:
+        if scope["unbounded_calls"]:
+            return {"reason": "uncertain_costs", "scope": name,
+                    "message": f"{names[name]}: {scope['unbounded_calls']} frühere(r) API-Aufruf(e) ohne bewertbare "
+                               "Kosten und ohne Reservierung; das Budget ist nicht sicher bewertbar."}
+        if Decimal(scope["used_usd"]) + Decimal(estimate["estimate_usd"]) > Decimal(scope["limit_usd"]):
+            return {"reason": "budget_exhausted", "scope": name,
+                    "message": f"{names[name]} von {scope['limit_usd']} USD reicht nicht: verbraucht oder reserviert "
+                               f"{scope['used_usd']} USD, geschätztes Maximum des nächsten Aufrufs "
+                               f"{estimate['estimate_usd']} USD."}
+    return None
+
+
+def run_result_usage(summary: dict, process_usage: dict | None = None) -> dict:
+    """The run-wide usage stored in a run's result (all processes, recoveries included).
+
+    Keeps the flat keys of earlier results (model_calls, input_tokens, ...) for the GUI and
+    history; token keys are present only when at least one call reported them.
+    """
+    usage = {key: value for key, value in (process_usage or {}).items()
+             if key in ("elapsed_seconds", "billing", "provider", "model", "auth")}
+    usage.update(model_calls=summary["calls"], succeeded_calls=summary["succeeded"], failed_calls=summary["failed"],
+                 interrupted_calls=summary["interrupted"] + summary["in_progress"],
+                 calls_without_usage=summary["calls_without_usage"], usage_complete=summary["complete"],
+                 call_duration_seconds=summary["duration_seconds"], scope="run")
+    if summary.get("legacy_runs"):
+        usage["legacy"] = True
+    for key, value in summary["tokens"].items():
+        if value is not None:
+            usage[key] = value
+    usage["cost"] = summary["cost"]
+    return usage

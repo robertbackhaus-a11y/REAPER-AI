@@ -148,10 +148,10 @@ class AnthropicProviderTests(unittest.TestCase):
             (error(402, "billing_error"), "quota", "fail"),
             (error(429, "rate_limit_error", code="enforced_spend_limit_reached"), "quota", "fail"),
             (error(429, "rate_limit_error", headers={"retry-after": "7"}), "rate_limit", "retry"),
-            (error(529, "overloaded_error"), "overloaded", "retry"),
+            (error(529, "overloaded_error"), "server", "retry"),
             (error(500, "api_error"), "server", "retry"),
             (error(500, "api_error", headers={"x-should-retry": "false"}), "server", "fail"),
-            (lambda _: httpx.Response(307, headers={"location": "https://elsewhere.example/v1/messages"}), "http", "fail"),
+            (lambda _: httpx.Response(307, headers={"location": "https://elsewhere.example/v1/messages"}), "other", "fail"),
             (throw(httpx.ConnectError("refused")), "connection", "retry"),
             (throw(httpx.ReadTimeout("timed out")), "timeout", "observe"),
             (stopped("max_tokens"), "incomplete", "observe"),
@@ -159,7 +159,7 @@ class AnthropicProviderTests(unittest.TestCase):
             (stopped("refusal", stop_details={"type": "refusal", "category": "cyber", "explanation": "declined"}),
              "refusal", "observe"),
             (stopped("tool_use"), "invalid_response", "observe"),
-            (lambda _: httpx.Response(200, json=message_payload(text="not json")), "invalid_response", "observe"),
+            (lambda _: httpx.Response(200, json=message_payload(text="not json")), "invalid_json", "observe"),
             (lambda _: httpx.Response(200, json=message_payload(content=[
                 {"type": "thinking", "thinking": "", "signature": "sig"}])), "invalid_response", "observe"),
         ]
