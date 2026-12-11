@@ -61,7 +61,7 @@ async function loadRunBudget(id) {
 function renderRunCost(run, stats, usage, terminalRun) {
   const cached = runBudgets.get(run.run_id); if (!cached) loadRunBudget(run.run_id);
   const accounting = { ...(usage || {}), billing: usage?.billing || run.result?.usage?.billing };
-  if (!accounting.billing) accounting.billing = run.provider === 'ollama' ? 'local' : run.provider === 'openai' && run.provider_auth === 'chatgpt' ? 'chatgpt_plan' : run.provider ? 'api' : '';
+  if (!accounting.billing) accounting.billing = run.provider === 'ollama' || run.provider === 'openai_compatible' ? 'local' : run.provider === 'openai' && run.provider_auth === 'chatgpt' ? 'chatgpt_plan' : run.provider ? 'api' : '';
   if (terminalRun && cached?.cost) accounting.cost = cached.cost;
   setText('run-cost', RunStatus.costText(accounting));
   const budget = stats?.budget?.run || stats?.budget?.project ? stats.budget : cached?.budget;

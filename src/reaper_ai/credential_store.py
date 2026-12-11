@@ -62,6 +62,9 @@ if os.name == "nt":
     _advapi32.CredDeleteW.restype = wintypes.BOOL
     _advapi32.CredFree.argtypes = [ctypes.c_void_p]
     _advapi32.CredFree.restype = None
+    _advapi32.CredEnumerateW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                         ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(_CREDENTIAL)))]
+    _advapi32.CredEnumerateW.restype = wintypes.BOOL
 
 
 def _failure(action: str) -> CredentialStoreError:
@@ -130,7 +133,11 @@ def delete(name: str) -> bool:
 # as UTF-8 parts under a fresh generation, ``<name>/<generation>/<index>``, and the header entry
 # ``<name>`` ("<generation> <count> <sha256>") is written last in one CredWrite. Readers follow the
 # header and verify the checksum, so a refresh or rotation that rewrites the bundle never exposes a
-# mix of old and new parts; parts of the previous generation are removed after the switch.
+# mix of old and new parts. After the switch every part that is not of the current generation is
+# removed, so parts left behind by an interrupted earlier write (a generation written but never
+# switched to, or an old generation whose removal did not finish) do not stay in the store either.
+# Callers serialize writes and deletes (chatgpt_auth's refresh lock across processes), so no other
+# writer's not-yet-switched generation can exist while stale parts are removed.
 _BLOB_BYTES = 2_560
 _MAX_PARTS = 16
 
@@ -189,6 +196,50 @@ def _part(name: str, generation: str, index: int) -> str:
     return f"{target(name)}/{generation}/{index}"
 
 
+def _stored_parts(name: str) -> list[tuple[str, str]]:
+    """(target, generation) of every stored part of a bundle, of any generation."""
+    prefix = f"{target(name)}/"
+    count = wintypes.DWORD()
+    entries = ctypes.POINTER(ctypes.POINTER(_CREDENTIAL))()
+    if not _advapi32.CredEnumerateW(f"{prefix}*", 0, ctypes.byref(count), ctypes.byref(entries)):
+        if ctypes.get_last_error() == _ERROR_NOT_FOUND:
+            return []
+        raise _failure("enumerate")
+    try:
+        names = [entries[index].contents.TargetName or "" for index in range(count.value)]
+    finally:
+        _advapi32.CredFree(entries)
+    parts = []
+    for name_found in names:
+        if not name_found.casefold().startswith(prefix.casefold()):
+            continue
+        generation, _, index = name_found[len(prefix):].partition("/")
+        # Only entries shaped like this module's parts; nothing else under the prefix is touched.
+        if generation.isalnum() and index.isdigit():
+            parts.append((name_found, generation))
+    return parts
+
+
+def _remove_stale_parts(name: str, keep: str | None, *, strict: bool = False) -> int:
+    """Remove every part not of generation ``keep`` (all parts when None).
+
+    ``keep`` is the generation the header has just been switched to, so the active token set is
+    never removed. After a write the removal is best effort: the new bundle is already stored, and
+    a failure only leaves the stale parts for the next write or delete. ``strict`` (sign-out)
+    reports the failure instead.
+    """
+    removed = 0
+    try:
+        for part_target, generation in _stored_parts(name):
+            if keep is not None and generation.casefold() == keep.casefold():
+                continue
+            removed += _delete_raw(part_target)
+    except CredentialStoreError:
+        if strict:
+            raise
+    return removed
+
+
 def read_bundle(name: str) -> str | None:
     """Return a bundle written by ``write_bundle``; None when absent or not consistently readable."""
     if not available():
@@ -218,23 +269,17 @@ def write_bundle(name: str, secret: str) -> None:
     chunks = [data[index:index + _BLOB_BYTES] for index in range(0, max(1, len(data)), _BLOB_BYTES)]
     if len(chunks) > _MAX_PARTS:
         raise CredentialStoreError("Credential bundle is too large for the credential store")
-    previous = _header(name)
     generation = uuid.uuid4().hex[:12]
     for index, chunk in enumerate(chunks, 1):
         _write_raw(_part(name, generation, index), name, chunk)
     _write_raw(target(name), name, f"{generation} {len(chunks)} {hashlib.sha256(data).hexdigest()}".encode("ascii"))
-    if previous is not None:
-        for index in range(1, previous[1] + 1):
-            _delete_raw(_part(name, previous[0], index))
+    _remove_stale_parts(name, generation)
 
 
 def delete_bundle(name: str) -> bool:
-    """Remove the header and every part of the current bundle; False when there was none."""
+    """Remove the header and every stored part of any generation; False when there was no header."""
     if not available():
         raise _unavailable()
-    header = _header(name)
     found = _delete_raw(target(name))
-    if header is not None:
-        for index in range(1, header[1] + 1):
-            _delete_raw(_part(name, header[0], index))
+    _remove_stale_parts(name, None, strict=True)
     return found

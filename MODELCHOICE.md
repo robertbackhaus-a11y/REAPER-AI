@@ -369,3 +369,49 @@ model with this chain of observed coding, verification, recovery, and
 dirty-tree-preservation evidence. The conclusion remains bounded: it does not
 erase the documented recovery-metric caveat or terminal `inconclusive`
 diagnostics, and it does not prove general behavior for arbitrary tasks.
+
+## 13. L13 Cloud Provider Observations (v1.2.4 Phase B, 11 December 2026)
+
+Observed in the isolated acceptance instance only; details in ROADMAP.md,
+section "v1.2.4 Phase B". This is not a model comparison: two runs of one
+model on one route are not enough for a quality ranking.
+
+| Route / model | Run | Result | Calls / tools | Tokens (in / out / reasoning) | API cost |
+| --- | --- | --- | --- | --- | --- |
+| ChatGPT / `gpt-6.1-terra` (medium) | F2 `2bd6907caa9d` | not passed: `partial` after reading one file, nothing implemented | 3 / 2 | 8,395 / 273 / 41 | none (plan) |
+| ChatGPT / `gpt-6.1-terra` (medium) | F3 `ccec3c5d28e0` | passed, including cancellation after the fix and resume in a new API process | 14 (1 interrupted) / 11, 1 invalid decision | 53,834 / 1,857 / 127 | none (plan) |
+| OpenAI API / `gpt-6.1-terra` | F1 | not executed: no API credit (HTTP 429) | 1 rejected | none | USD 0 |
+| Anthropic API / `claude-sonnet-5-5` | F1 | not executed: no API credit (HTTP 400) | 1 rejected | none | USD 0 |
+
+**Observations.** On the ChatGPT route `gpt-6.1-terra` used very few reasoning
+tokens per call (7 to 18) despite effort `medium`. It fixed the F3 defect
+correctly, did not repeat the patch after recovery, and added a test and
+documentation, but in F2 it ended the run early with a premature final
+decision. One failed fixture is not enough to call the model unsuitable; it
+does show that a `partial` final decision after minimal exploration can end
+a run on this route. No observation exists yet for the API routes of
+`gpt-6.1-terra` and `claude-sonnet-5-5`.
+
+**Decision.** Qwen3.8-Q5 remains the local reference model. The cloud
+models stay configured as the L13 reference models; their functional
+assessment on the API routes is open until paid runs are possible.
+
+## 14. L15 OpenAI-compatible Route (v1.2.4 Phase C, 11 December 2026)
+
+Qwen3.8-Q5 was run through Ollama's OpenAI-compatible API
+(`http://127.0.0.1:11434/v1`, model ID `qwen3.8-q5:latest`) with the
+generic provider `openai_compatible`, temperature 0.2, top_p 0.9,
+max_tokens 4096, and `response_format` `json_object`.
+
+| Fixture | Result | Calls | Tokens (in / out) | Cost |
+| --- | --- | --- | --- | --- |
+| F1 median (run `c78a829ea62b`, cancelled after the fix and resumed) | passed; tests 2/2 and 8 extra cases independently | 5 (1 interrupted) | 11,202 / 4,174 | local, not applicable |
+
+**Observations.** On this route the model produced valid JSON decisions in
+every completed call, returned its reasoning separately, and did not repeat
+the patch after recovery. Ollama reported no reasoning-token count here.
+One fixture is no comparison with the native route; it shows that the
+model is usable through the generic adapter.
+
+**Decision.** Qwen3.8-Q5 remains the local reference model; the native
+Ollama provider remains the default route for it.

@@ -4,6 +4,7 @@
 
 import isolated_data  # noqa: F401  -- before reaper_ai: isolated REAPER_DATA_DIR and credential target
 import json
+import threading
 import time
 import unittest
 import uuid
@@ -138,6 +139,44 @@ class ChatGPTAuthTests(unittest.TestCase):
             chatgpt_auth.access_token()
         self.assertTrue(ended.exception.sign_in_required)
         self.assertIsNone(chatgpt_auth.load_tokens())
+
+    def test_stale_token_parts_removed_without_touching_the_active_generation(self):
+        # v1.2.4 (L06): parts left by an interrupted write (never switched to) or an interrupted
+        # cleanup (old generation) used to stay in the Credential Manager after token rotation.
+        store, name = credential_store, chatgpt_auth.SECRET_NAME
+        # Also on failure: no seeded fragment may stay in the Credential Manager (B0).
+        self.addCleanup(lambda: store._delete_raw(store.target(name)) or store._remove_stale_parts(name, None))
+        stored_tokens()
+        for generation, count in (("0dd0000000a1", 1), ("0dd0000000b2", 2)):
+            for index in range(1, count + 1):
+                store._write_raw(store._part(name, generation, index), name, b"stale-token-fragment")
+        unrelated = f"{store.target(name)}/notes"
+        store._write_raw(unrelated, name, b"not a bundle part")
+        self.addCleanup(store._delete_raw, unrelated)
+        self.assertEqual(len(store._stored_parts(name)), 5)
+
+        # Concurrent rotations, serialized by the refresh lock as in production.
+        def rotate(number):
+            with chatgpt_auth._refresh_lock():
+                chatgpt_auth._save_tokens({**chatgpt_auth.load_tokens(), "access_token": f"at-{number}-" + "b" * 3000})
+        workers = [threading.Thread(target=rotate, args=(number,)) for number in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        generation = store._header(name)[0]
+        self.assertEqual({part[1] for part in store._stored_parts(name)}, {generation})
+        self.assertEqual(len(store._stored_parts(name)), store._header(name)[1])
+        self.assertTrue(chatgpt_auth.load_tokens()["access_token"].startswith("at-"))
+        self.assertEqual(store._read_raw(unrelated), b"not a bundle part")
+
+        # Sign-out removes every part of every generation, also when the header is already unreadable.
+        store._write_raw(store._part(name, "0dd0000000c3", 1), name, b"stale-token-fragment")
+        store._write_raw(store.target(name), name, b"corrupt header")
+        self.assertIsNone(chatgpt_auth.load_tokens())
+        self.assertTrue(chatgpt_auth.clear_tokens())
+        self.assertEqual(store._stored_parts(name), [])
+        self.assertIsNone(store._read_raw(store.target(name)))
 
     def test_streamed_decision_parameters_models_and_usage_limit(self):
         stored_tokens()

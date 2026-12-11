@@ -118,6 +118,8 @@
   // L14: the API consumption value of a run, task, or project. Unknown values are never shown as 0.
   function costText(usage) {
     const cost = usage?.cost; const billing = usage?.billing;
+    // L15: a local OpenAI-compatible endpoint; REAPER cannot see whether a user-run proxy calls paid services.
+    if (billing === 'local' && usage?.provider === 'openai_compatible') return 'Local endpoint – external API costs not calculated.';
     if (billing === 'local') return 'nicht anwendbar: keine externen API-Gebühren (lokales Modell)';
     if (billing === 'chatgpt_plan') return 'Subscription (ChatGPT-Plan): keine API-Preise, kein Restkontingent bekannt';
     if (!cost) return 'nicht erfasst';
@@ -153,14 +155,14 @@
   }
   function budgetStopText(stop) { return stop?.message ? `Budget-Stopp: ${stop.message}` : ''; }
   function liveUsage(stats) { return stats?.usage ? { ...stats.usage, model_calls: stats.modelCalls } : null; }
-  const providerNames = { ollama: 'Ollama', openai: 'OpenAI', anthropic: 'Anthropic' };
-  const authNames = { none: 'ohne Anmeldung', api_key: 'API-Key', chatgpt: 'Sign in with ChatGPT' };
+  const providerNames = { ollama: 'Ollama', openai: 'OpenAI', anthropic: 'Anthropic', openai_compatible: 'OpenAI-compatible Local' };
+  const authNames = { none: 'ohne Anmeldung', api_key: 'API-Key', chatgpt: 'Sign in with ChatGPT', bearer_token: 'lokaler Token' };
   // L09/L08: plan usage is never shown as API cost; no prices here (L14).
   const billingNames = { local: 'lokal, keine Abrechnung', api: 'API-Abrechnung', chatgpt_plan: 'ChatGPT-Abonnement' };
   function runAccounting(run) {
     const recorded = run?.result?.usage || {}; const provider = run?.provider || recorded.provider || '';
-    const auth = recorded.auth || (provider === 'ollama' ? 'none' : provider === 'openai' ? (run?.provider_auth === 'chatgpt' ? 'chatgpt' : 'api_key') : provider === 'anthropic' ? 'api_key' : '');
-    const billing = recorded.billing || (auth === 'none' ? 'local' : auth === 'chatgpt' ? 'chatgpt_plan' : auth ? 'api' : '');
+    const auth = recorded.auth || (provider === 'openai_compatible' ? run?.provider_auth || 'none' : provider === 'ollama' ? 'none' : provider === 'openai' ? (run?.provider_auth === 'chatgpt' ? 'chatgpt' : 'api_key') : provider === 'anthropic' ? 'api_key' : '');
+    const billing = recorded.billing || (auth === 'none' || provider === 'openai_compatible' ? 'local' : auth === 'chatgpt' ? 'chatgpt_plan' : auth ? 'api' : '');
     return { auth, billing };
   }
   function modelText(run, stats) {

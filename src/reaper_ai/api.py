@@ -23,8 +23,8 @@ from pydantic import BaseModel, Field
 
 from reaper_ai import __version__, chatgpt_auth, credential_store, mcp_client, pricing, tools
 from reaper_ai.persistence import StorageError, Store, run_result_usage
-from reaper_ai.providers import (DEFAULT_PROVIDER, PROVIDER_IDS, OpenAIProvider, ProviderError,
-                                 credential_environment, credential_status, enable_credential_store, get_provider,
+from reaper_ai.providers import (DEFAULT_PROVIDER, PROVIDER_IDS, OpenAICompatibleProvider, OpenAIProvider, ProviderError,
+                                 credential, credential_environment, credential_status, enable_credential_store, get_provider,
                                  provider_class, take_credentials, validate_auth, validate_endpoint)
 from reaper_ai.repository_index import RepositoryIndexError, refresh_project_index
 
@@ -134,9 +134,17 @@ _MAX_LOG = 128_000
 _store = Store()
 
 
+def _is_local_provider(provider_id: str | None) -> bool:
+    """Ollama and local OpenAI-compatible servers (L15): no external API fees, editable endpoint."""
+    try:
+        return provider_class(provider_id or DEFAULT_PROVIDER).location == "local"
+    except ProviderError:
+        return False
+
+
 def _billing(provider_id: str | None, auth: str | None) -> str:
     """How a run's provider calls are billed: local, api, or chatgpt_plan (never priced as API usage)."""
-    if (provider_id or DEFAULT_PROVIDER) == DEFAULT_PROVIDER:
+    if _is_local_provider(provider_id):
         return "local"
     return "chatgpt_plan" if provider_id == "openai" and auth == "chatgpt" else "api"
 
@@ -153,8 +161,8 @@ def _with_run_usage(entry: dict, result: Any) -> Any:
     process = result.get("usage") if isinstance(result, dict) and isinstance(result.get("usage"), dict) else {}
     defaults = {"provider": entry.get("provider") or DEFAULT_PROVIDER, "model": entry.get("model"),
                 "billing": _billing(entry.get("provider"), entry.get("provider_auth")),
-                "auth": entry.get("provider_auth") or ("none" if (entry.get("provider") or DEFAULT_PROVIDER)
-                                                       == DEFAULT_PROVIDER else "api_key")}
+                "auth": entry.get("provider_auth") or ("none" if _is_local_provider(entry.get("provider"))
+                                                       else "api_key")}
     try:
         _store.interrupt_provider_calls(entry["run_id"])
         summary = _store.usage_summary(run_id=entry["run_id"])
@@ -375,7 +383,7 @@ def health():
 
 
 def _global_endpoint(provider_id: str) -> str | None:
-    """The endpoint saved under Settings > Model providers (only Ollama's is editable)."""
+    """The endpoint saved under Settings > Model providers (only local providers' endpoints are editable)."""
     try:
         return _store.provider_endpoints().get(provider_id)
     except StorageError as exc:
@@ -387,7 +395,8 @@ def _provider_or_422(provider_id: str, endpoint: str | None = None, *, auth: str
     """Resolve a configured provider; unknown IDs, bad endpoints and missing credentials fail explicitly.
 
     Endpoint order: the given (project or run) endpoint, the global provider setting, then the
-    provider's own default (Ollama: ``REAPER_OLLAMA_URL``, then http://127.0.0.1:11434).
+    provider's own default (Ollama: ``REAPER_OLLAMA_URL``, then http://127.0.0.1:11434; OpenAI-compatible
+    local servers: http://127.0.0.1:1234/v1).
     ``auth`` is OpenAI's authentication method; ChatGPT requires a sign-in with granted plan usage
     and never uses an API key instead.
     """
@@ -400,6 +409,44 @@ def _provider_or_422(provider_id: str, endpoint: str | None = None, *, auth: str
     except ProviderError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return provider
+
+
+# --- Local OpenAI-compatible servers (L15): token bound to one endpoint ------------------------------
+_LOCAL = OpenAICompatibleProvider
+
+
+def _local_token_binding(source: str | None) -> str | None:
+    """The endpoint a configured local token belongs to (non-secret), or None when it is unbound.
+
+    A token saved through the GUI is bound to the endpoint chosen when it was saved (``provider_settings``);
+    a token from ``OPENAI_COMPATIBLE_API_KEY`` is bound by ``REAPER_OPENAI_COMPATIBLE_TOKEN_ENDPOINT``.
+    Changing an endpoint never moves the binding, so a token never follows the configuration to another server.
+    """
+    if source == "credential_store":
+        try:
+            value = _store.provider_registration(_LOCAL.provider_id).get("token_endpoint")
+        except StorageError as exc:
+            raise _storage_failure(exc) from exc
+    elif source == "environment":
+        value = os.environ.get(_LOCAL.token_endpoint_env, "").strip() or None
+    else:
+        return None
+    try:
+        return validate_endpoint(_LOCAL.provider_id, value) if isinstance(value, str) and value else None
+    except ProviderError:
+        return None
+
+
+def _local_token(endpoint: str) -> tuple[str | None, str | None]:
+    """The local token for exactly this resolved endpoint and its non-secret reference, else (None, None)."""
+    status = credential_status(_LOCAL.credential_env)
+    if not status["configured"] or _local_token_binding(status["source"]) != endpoint:
+        return None, None
+    try:
+        token = credential(_LOCAL.credential_env)
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return (token, f"{status['source']}:{_LOCAL.credential_env}@{endpoint}") if token else (None, None)
 
 
 def _chatgpt_ready(account: str | None = None) -> str:
@@ -432,26 +479,121 @@ def _chatgpt_account() -> str:
 
 
 def _installed_models(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None = None,
-                      auth: str | None = None) -> list[str]:
+                      auth: str | None = None, account: dict | None = None, key: str | None = None) -> list[str]:
     # The run's provider and endpoint list the models; the engine child uses the same configuration.
+    # ``account`` receives the account the cloud provider's response named (API keys, L12);
+    # ``key`` is the API key the run's engine will receive, so both use the same credential.
     provider = _provider_or_422(provider_id, endpoint, auth=auth)
+    if key:
+        provider.pinned_key = key
     try:
-        return provider.list_models()
+        models = provider.list_models()
     except ProviderError as exc:
         # A missing credential is a local configuration error; everything else is the provider's.
         status = 422 if exc.kind == "configuration" else 503
         raise HTTPException(status_code=status, detail=f"{provider.label} models unavailable: {exc}") from exc
+    if account is not None:
+        account["organization"] = getattr(provider, "account_reference", None)
+        account["capabilities"] = getattr(provider, "capabilities", None) or {}
+    return models
 
 
-def _run_models(provider_id: str, endpoint: str | None, auth: str | None) -> list[str]:
-    """The model list a run is checked against: the ChatGPT account's list for plan-funded runs."""
+def _run_models(provider_id: str, endpoint: str | None, auth: str | None,
+                credentials: dict[str, str] | None = None) -> tuple[list[str], str | None, dict]:
+    """The model list a run is checked against, and the API key's confirmed account.
+
+    Plan-funded runs check the ChatGPT account's list; their account is the ID-token subject.
+    For API keys the free model-list request names the organization that owns the key
+    (``openai-organization``) and, for Anthropic, also the workspace it resolved to
+    (``anthropic-organization-id`` + ``anthropic-workspace-id``, stored as ``org/workspace``);
+    None when not (fully) reported, and for Ollama. ``credentials`` is the run's credential
+    environment: the list is requested with exactly the key the engine receives. The third value
+    holds the per-model capabilities the list reported (Anthropic), empty when none.
+    """
     if auth == "chatgpt":
-        return _installed_models(provider_id, endpoint, auth)
-    return _installed_models(provider_id, endpoint)
+        return _installed_models(provider_id, endpoint, auth), None, {}
+    account: dict = {}
+    key = next(iter((credentials or {}).values()), None)
+    models = _installed_models(provider_id, endpoint, account=account, key=key)
+    return models, account.get("organization"), account.get("capabilities") or {}
+
+
+def _check_reported_capabilities(model: str, options: dict, capabilities: dict) -> None:
+    """Refuse a run whose parameters the provider's model list reports as unsupported (L07, B0).
+
+    Covers settings saved before the GUI guard or through the API: they would otherwise start a
+    run that the provider rejects on its first call. Unreported capabilities stay allowed.
+    """
+    caps = capabilities.get(model) if isinstance(capabilities.get(model), dict) else {}
+    problems = [f"{group} {options[group]!r}" for group in ("effort", "thinking")
+                if group in options and (caps.get(group) or {}).get(options[group]) is False]
+    limit = caps.get("max_tokens")
+    if isinstance(limit, int) and isinstance(options.get("max_tokens"), int) and options["max_tokens"] > limit:
+        problems.append(f"max_tokens {options['max_tokens']} (reported maximum {limit})")
+    if problems:
+        raise HTTPException(status_code=422, detail=f"Model {model} does not support {', '.join(problems)} according "
+                            "to the provider's model list; change the project's model parameters (nothing was sent)")
+
+
+def _run_credentials(provider_id: str, auth: str | None) -> dict[str, str]:
+    """The run's credential, read once for the identity check and the engine environment."""
+    try:
+        return credential_environment(provider_id, auth)
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _check_run_organization(entry: dict, organization: str | None) -> None:
+    """Recovery of an API-key run continues only on the organization it started with (v1.2.4, L12).
+
+    The key itself may have been replaced (a new key of the same organization is fine); a key of
+    another organization, or a key whose organization cannot be confirmed, would silently move the
+    run's billing, so recovery refuses instead of switching.
+    """
+    recorded = entry.get("provider_account")
+    provider_id = entry.get("provider") or DEFAULT_PROVIDER
+    if entry.get("provider_auth") == "chatgpt" or provider_id not in _API_KEY_PROVIDERS:
+        return
+    if not recorded:
+        # Runs from before v1.2.4, or whose provider reported no (complete) identity at start: the
+        # account that paid for them is unknown and is never assumed to be the configured one.
+        raise HTTPException(status_code=422, detail="This run has no confirmed API account (started before v1.2.4 "
+                            "or without the provider's organization report); resuming it could bill another "
+                            "organization or workspace. Start a new run instead (no account switch)")
+    if organization == recorded:
+        return
+    found = f"the configured API key belongs to {organization}" if organization else \
+        "the account of the configured API key could not be confirmed"
+    raise HTTPException(status_code=422, detail=f"This run was started with an API key of {recorded}; "
+                        f"{found}. Configure a key of that organization (and workspace) to resume it, "
+                        "or start a new run (no account switch)")
+
+
+def _local_run_credentials(entry: dict) -> dict[str, str]:
+    """Recovery of a local OpenAI-compatible run with exactly its recorded authentication (L15).
+
+    A run without a token resumes without one, even if a token is bound to its endpoint now; a run with a
+    token resumes only with a token of the same reference bound to the same recorded endpoint. Otherwise
+    recovery is refused and the checkpoint stays as it is.
+    """
+    endpoint = entry.get("provider_endpoint") or ""
+    if entry.get("provider_auth") != _LOCAL.token_auth:
+        return {}
+    token, reference = _local_token(endpoint)
+    if token is None or reference != entry.get("provider_account"):
+        raise HTTPException(status_code=422, detail=f"This run used a local token bound to {endpoint}; no token with "
+                            "that binding is configured now. Configure it for that endpoint to resume, or start a "
+                            "new run (the checkpoint is kept; no token is sent to another endpoint)")
+    return {_LOCAL.credential_env: token}
+
+
+# Providers whose runs are paid with an API key and bound to the key's account for recovery.
+_API_KEY_PROVIDERS = (OpenAIProvider.provider_id, "anthropic")
 
 
 def _engine_environment(provider_id: str, endpoint: str | None, model: str, model_options: dict,
-                        auth: str | None = None, account: str | None = None) -> dict[str, str]:
+                        auth: str | None = None, account: str | None = None,
+                        credentials: dict[str, str] | None = None) -> dict[str, str]:
     """Supervisor and engine environment with the run's own model configuration.
 
     The API environment no longer holds provider credentials; only the credential of the
@@ -461,7 +603,8 @@ def _engine_environment(provider_id: str, endpoint: str | None, model: str, mode
     """
     env = os.environ.copy()
     auth = validate_auth(provider_id, auth)
-    env.update(credential_environment(provider_id, auth))
+    # The credential read for the run's identity check, when given; never a second, later read.
+    env.update(credential_environment(provider_id, auth) if credentials is None else credentials)
     if auth == "chatgpt":
         env.pop(OpenAIProvider.credential_env, None)
     env["REAPER_PROVIDER"] = provider_id
@@ -503,6 +646,9 @@ def get_models(provider: str | None = None, project_id: str | None = None, endpo
             _chatgpt_ready()
         except ProviderError as exc:
             raise HTTPException(status_code=422, detail=f"OpenAI models unavailable: {exc}") from exc
+    if provider == _LOCAL.provider_id:
+        # Only a token bound to exactly this endpoint is sent; a request's own auth value is ignored.
+        resolved.token_mode, (resolved.pinned_key, _) = None, _local_token(resolved.base_url)
     try:
         models = resolved.list_models()
     except ProviderError as exc:
@@ -529,16 +675,29 @@ def _provider_info(provider_id: str) -> dict:
         environment = os.environ.get("REAPER_OLLAMA_URL", "").strip()
         source = "settings" if saved else "environment" if environment else "default"
         endpoint = get_provider(provider_id, saved).base_url
+    elif cls.location == "local":
+        # L15: loopback only; a saved endpoint that no longer validates is reported, not used silently.
+        try:
+            endpoint, source = get_provider(provider_id, saved).base_url, "settings" if saved else "default"
+        except ProviderError:
+            endpoint, source = saved, "invalid"
     else:
         source, endpoint = "official", cls.official_endpoint
     info = {"provider": provider_id, "label": cls.label, "location": cls.location, "endpoint": endpoint,
-            "endpoint_source": source, "endpoint_editable": provider_id == DEFAULT_PROVIDER, "auth": cls.auth}
+            "endpoint_source": source, "endpoint_editable": cls.location == "local", "auth": cls.auth}
     if cls.credential_env:
-        info["credential"] = credential_status(cls.credential_env)
+        info["credential"] = {**credential_status(cls.credential_env),
+                              "optional": bool(getattr(cls, "credential_optional", False))}
+    if hasattr(cls, "default_endpoint"):
+        info["default_endpoint"] = cls.default_endpoint
+    if provider_id == _LOCAL.provider_id:
+        # L15: the endpoint the local token is bound to (non-secret); runs elsewhere send no token.
+        info["token_endpoint"] = _local_token_binding(info["credential"]["source"])
+        info["billing_label"] = "Local endpoint – external API costs not calculated."
     # The parameter values the provider validates (L07), so the GUI offers exactly these.
     info["parameters"] = {key: list(getattr(cls, attr)) for key, attr in (
         ("reasoning_effort", "reasoning_efforts"), ("effort", "efforts"), ("thinking", "thinking_types"),
-        ("thinking_display", "thinking_displays")) if hasattr(cls, attr)}
+        ("thinking_display", "thinking_displays"), ("response_format", "response_formats")) if hasattr(cls, attr)}
     info["defaults"] = dict(cls.default_options)
     if provider_id == OpenAIProvider.provider_id:
         # L09: API key or Sign in with ChatGPT; parameters and billing differ per method.
@@ -685,7 +844,7 @@ class ProviderSettingsRequest(BaseModel):
 def update_provider_settings(provider_id: str, request: ProviderSettingsRequest):
     """Set the global default endpoint; projects with their own endpoint and recorded runs are unaffected."""
     _provider_class_or_404(provider_id)
-    if provider_id != DEFAULT_PROVIDER:
+    if not _is_local_provider(provider_id):
         raise HTTPException(status_code=422, detail="Cloud providers use their official endpoint; it cannot be changed")
     try:
         endpoint = validate_endpoint(provider_id, request.endpoint)
@@ -725,10 +884,23 @@ async def save_provider_credential(provider_id: str, request: Request):
     key = key.strip()
     if len(key) > credential_store.MAX_SECRET_CHARS or any(ch.isspace() or not ch.isprintable() for ch in key):
         raise HTTPException(status_code=422, detail="api_key must be at most 1000 printable characters without spaces")
+    binding = None
+    if provider_id == _LOCAL.provider_id:
+        # L15: the token belongs to one endpoint: the given one, else the current global endpoint.
+        try:
+            raw = body.get("endpoint") if isinstance(body.get("endpoint"), str) and body["endpoint"].strip() else None
+            binding = get_provider(provider_id, raw or _global_endpoint(provider_id)).base_url
+        except ProviderError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         credential_store.write(name, key)
+        if binding:
+            _store.set_provider_registration(provider_id, {**_store.provider_registration(provider_id),
+                                                           "token_endpoint": binding})
     except credential_store.CredentialStoreError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
     return _provider_info(provider_id)
 
 
@@ -738,8 +910,14 @@ def delete_provider_credential(provider_id: str):
     name = _credential_name(provider_id)
     try:
         credential_store.delete(name)
+        if provider_id == _LOCAL.provider_id:
+            registration = _store.provider_registration(provider_id)
+            registration.pop("token_endpoint", None)
+            _store.set_provider_registration(provider_id, registration)
     except credential_store.CredentialStoreError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except StorageError as exc:
+        raise _storage_failure(exc) from exc
     return _provider_info(provider_id)
 
 
@@ -960,6 +1138,11 @@ def update_project(project_id: str, request: ProjectUpdateRequest):
         changes["mcp_servers"] = _validate_mcp_selection(changes["mcp_servers"])
     if changes.get("provider") is not None or changes.get("provider_endpoint") is not None:
         provider_id = changes.get("provider") or existing["provider"]
+        if (provider_id != existing["provider"] and changes.get("provider_endpoint") is None
+                and existing.get("provider_endpoint")):
+            # L15: one provider's endpoint is never taken over by another (e.g. Ollama -> OpenAI-compatible).
+            raise HTTPException(status_code=422, detail="Switching the provider requires an explicit "
+                                "provider_endpoint (\"\" for the new provider's default)")
         endpoint = changes["provider_endpoint"] if changes.get("provider_endpoint") is not None \
             else existing.get("provider_endpoint")
         _provider_or_422(provider_id, endpoint)
@@ -1475,17 +1658,31 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
     provider = _provider_or_422(provider_id, provider_endpoint, auth=provider_auth, credential=True)
     # Recorded with the run (L09): recovery uses it, never the project's later choice.
     provider_auth = getattr(provider, "auth_method", None)
-    provider_account = _chatgpt_account() if provider_auth == "chatgpt" else None
     # Record the actually resolved endpoint, so recovery is independent of later changes to the
     # project endpoint or the global default (Ollama: REAPER_OLLAMA_URL).
     provider_endpoint = provider.base_url
-    available = _run_models(provider_id, provider_endpoint, provider_auth)
+    if provider_id == _LOCAL.provider_id:
+        # L15: a token only when one is bound to exactly this endpoint; the run records the mode and the
+        # token's non-secret reference, never the token.
+        token, local_reference = _local_token(provider_endpoint)
+        provider_auth = _LOCAL.token_auth if token else None
+        credentials = {_LOCAL.credential_env: token} if token else {}
+    else:
+        credentials = _run_credentials(provider_id, provider_auth)
+    available, organization, capabilities = _run_models(provider_id, provider_endpoint, provider_auth, credentials)
+    # The account the run is bound to: the ChatGPT account, or the API key's organization (v1.2.4).
+    provider_account = _chatgpt_account() if provider_auth == "chatgpt" else organization
+    if provider_id == _LOCAL.provider_id:
+        provider_account = local_reference
     default = "qwen3.6:35b"
     model = project["model"] if project else request.model or default
     if model not in available:
-        raise HTTPException(status_code=422, detail=f"Model not installed: {model}")
+        raise HTTPException(status_code=422, detail=f"Model not installed: {model}" if provider_id == DEFAULT_PROVIDER
+                            else f"Model {model} is not available at {provider.label} ({provider_endpoint}); "
+                            "nothing was started and no other provider or model is used")
     # The provider keeps its own parameters from the project (Ollama: its decision options and defaults).
     model_options = provider.model_options(project)
+    _check_reported_capabilities(model, model_options, capabilities)
     project_system_prompt = project["system_prompt"] if project else ""
     run_id = uuid.uuid4().hex[:12]
     log_path = Path(tempfile.gettempdir()) / f"reaper-api-{run_id}.log"
@@ -1537,7 +1734,7 @@ def _start_run(request: StartRequest, queue_task: dict | None = None):
         try:
             with log_path.open("wb") as output:
                 env = _engine_environment(provider_id, provider_endpoint, model, model_options, provider_auth,
-                                          provider_account)
+                                          provider_account, credentials)
                 env["REAPER_PROJECT_SYSTEM_PROMPT"] = project_system_prompt
                 env["REAPER_API_RUN_ID"] = run_id
                 env.update(_task_mode_environment(request.task, request.project_id, queue_task))
@@ -1744,9 +1941,20 @@ def resume_run(run_id: str):
     provider_auth = entry.get("provider_auth")
     provider = _provider_or_422(provider_id, entry.get("provider_endpoint"), auth=provider_auth, credential=True,
                                 account=entry.get("provider_account"))
-    if entry["model"] not in _run_models(provider_id, entry.get("provider_endpoint"), provider_auth):
-        raise HTTPException(status_code=422, detail=f"Model not installed: {entry['model']}")
+    if provider_id == _LOCAL.provider_id:
+        credentials = _local_run_credentials(entry)
+    else:
+        credentials = _run_credentials(provider_id, provider_auth)
+    available, organization, capabilities = _run_models(provider_id, entry.get("provider_endpoint"), provider_auth,
+                                                        credentials)
+    _check_run_organization(entry, organization)
+    if entry["model"] not in available:
+        raise HTTPException(status_code=422, detail=f"Model not installed: {entry['model']}" if provider_id ==
+                            DEFAULT_PROVIDER else f"Model {entry['model']} is no longer available at the run's endpoint "
+                            f"{entry.get('provider_endpoint')}; the checkpoint is kept and no other model or "
+                            "provider is used")
     model_options = provider.model_options(entry.get("model_options"))
+    _check_reported_capabilities(entry["model"], model_options, capabilities)
     try:
         project = _store.get_project(entry["project_id"]) if entry.get("project_id") else None
     except StorageError as exc:
@@ -1761,7 +1969,7 @@ def resume_run(run_id: str):
             _store.resume_run(run_id)
             with log_path.open("wb") as output:
                 env = _engine_environment(provider_id, entry.get("provider_endpoint"), entry["model"], model_options,
-                                          provider_auth, entry.get("provider_account"))
+                                          provider_auth, entry.get("provider_account"), credentials)
                 env["REAPER_PROJECT_SYSTEM_PROMPT"] = entry.get("project_system_prompt") or ""
                 env.update(_task_mode_environment(entry["task"], entry.get("project_id"),
                                                   _store.task_for_run(run_id)))

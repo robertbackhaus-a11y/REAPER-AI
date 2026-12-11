@@ -213,6 +213,36 @@ class CostBudgetTests(unittest.TestCase):
         last = api._store.list_provider_calls(run_id)[-1]
         self.assertEqual((last["billing"], last["cost_status"], last["reserved_usd"]), ("chatgpt_plan", "not_applicable", None))
 
+    def test_billing_refusals_release_their_reservation_only_when_no_inference_ran(self):
+        """v1.2.4 Phase C: documented billing refusals free the reservation; uncertain outcomes keep it."""
+        run_id = self.new_run(budget="1")
+        anthropic_credit = lambda _: httpx.Response(400, json={"type": "error", "error": {
+            "type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API. "
+            "Please go to Plans & Billing to upgrade or purchase credits."}, "request_id": "req_test"})
+        openai_credit = lambda _: httpx.Response(429, json={"error": {
+            "type": "insufficient_quota", "code": "credit_balance_exhausted", "message": "You have no credits remaining."}})
+        cases = [(anthropic_credit, {}, True), (openai_credit, {"provider": "openai", "model": "gpt-6.1-terra",
+                                                                "auth": "api_key", "options": {"max_output_tokens": 1000}}, True),
+                 (lambda _: httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": "bad"}}), {}, False),
+                 (lambda _: httpx.Response(429, json={"error": {"type": "rate_limit_error", "message": "slow"}}), {}, False),
+                 (lambda _: httpx.Response(500, json={"error": {"type": "api_error", "message": "x"}}), {}, False)]
+        for reply, kwargs, released in cases:
+            with self.assertRaises(providers.ProviderError) as failed:
+                self.ask(reply, run_id=run_id, **kwargs)
+            call = api._store.list_provider_calls(run_id)[-1]
+            self.assertIsNotNone(call["reserved_usd"])  # the reservation amount stays on record
+            self.assertEqual(call["cost_reason"] == "rejected_before_inference", released, call)
+            if released:
+                self.assertEqual((failed.exception.kind, failed.exception.disposition, call["cost_status"]),
+                                 ("quota", "fail", "not_applicable"))
+                self.assertTrue(call["error_message"])
+        with self.assertRaises(providers.ProviderError):
+            self.ask(lambda _: (_ for _ in ()).throw(httpx.ReadTimeout("timed out")), run_id=run_id)
+        calls = api._store.list_provider_calls(run_id)
+        uncertain = sum(Decimal(call["reserved_usd"]) for call in calls if call["cost_reason"] != "rejected_before_inference")
+        self.assertEqual(Decimal(api._store.budget_status(run_id=run_id)["run"]["reserved_uncertain_usd"]), uncertain)
+        self.assertEqual(sum(call["cost_reason"] == "rejected_before_inference" for call in calls), 2)
+
     def test_parallel_runs_cannot_claim_the_same_project_budget(self):
         api.set_project_budget(self.project["project_id"], api.ProjectBudgetRequest(project_budget_usd="1.00"))
         runs = [self.new_run() for _ in range(8)]

@@ -37,6 +37,8 @@ PROVIDER_CALL_STATUSES = ("started", "succeeded", "failed", "interrupted")
 _INTERRUPTED_COST = ("cost_status = CASE WHEN billing = 'api' THEN 'unknown' ELSE 'not_applicable' END, "
                      "cost_reason = CASE WHEN billing = 'api' THEN 'interrupted' ELSE billing END")
 # Dimensions usage can be grouped by (L08); "task" is the project task whose conversation holds the run.
+# v1.2.4 Phase C: cost reason of an API call the provider refused for billing reasons before any inference.
+REJECTED_BEFORE_INFERENCE = "rejected_before_inference"
 USAGE_DIMENSIONS = ("provider", "model", "auth", "billing", "run_id", "task_id")
 _DEFAULT_MODEL = "qwen3.8-q5:latest"
 _DEFAULT_MODEL_OPTIONS = {"temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16_384}
@@ -1345,7 +1347,8 @@ class Store:
         # Historical OpenAI runs recorded no authentication method; they used an API key.
         if item["provider"] == "openai":
             item["provider_auth"] = item.get("provider_auth") or "api_key"
-        else:
+        elif item["provider"] != "openai_compatible":
+            # L15: local OpenAI-compatible runs keep their recorded mode (none or bearer_token).
             item["provider_auth"] = None
         return item
 
@@ -1431,6 +1434,12 @@ class Store:
                 if row is None:
                     return None
                 cost = pricing.call_cost(row["provider"], row["billing"], values, self._decoded(row["price_json"]))
+                if (row["billing"] == "api" and error.get("rejected_before_inference") is True
+                        and all(values[key] is None for key in USAGE_COLUMNS)):
+                    # v1.2.4 Phase C: a documented billing refusal (no credit, spend or usage limit) admitted no
+                    # inference. The call keeps its error and its reservation amount for the record; its cost is
+                    # not applicable and the reservation no longer counts against budgets (budget_spend).
+                    cost = {"status": "not_applicable", "cost_usd": None, "reason": REJECTED_BEFORE_INFERENCE}
                 values.update(cost_status=cost["status"], cost_usd=cost["cost_usd"], cost_reason=cost["reason"])
                 assignments = ", ".join(f"{key} = :{key}" for key in values if key != "call_id")
                 cursor = connection.execute(
@@ -1760,6 +1769,9 @@ def budget_spend(calls: list[dict]) -> dict:
              "unknown_calls": 0, "unbounded_calls": 0}
     for call in calls:
         if call.get("billing") != "api":
+            continue
+        if call.get("cost_reason") == REJECTED_BEFORE_INFERENCE:
+            # Released reservation: the provider refused the request for billing reasons before inference.
             continue
         if call.get("cost_status") == "calculated":
             spend["calculated"] += Decimal(call["cost_usd"])

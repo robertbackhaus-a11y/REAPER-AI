@@ -103,7 +103,7 @@ class ApiPersistenceTests(unittest.TestCase):
             envs.append(kwargs["env"])
             return Process()
 
-        def installed(provider_id="ollama", endpoint=None):
+        def installed(provider_id="ollama", endpoint=None, account=None, key=None):
             listed.append((provider_id, endpoint))
             return ["model-a", "model-b"]
 

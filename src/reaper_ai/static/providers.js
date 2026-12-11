@@ -10,18 +10,23 @@
 
 (function (root) {
   const locationLabels = { local: 'lokal', cloud: 'Cloud' };
+  // L15: providers whose endpoint is configurable (loopback only for OpenAI-compatible servers).
+  const localProviders = ['ollama', 'openai_compatible'];
+  const responseFormatLabels = { json_object: 'json_object (llama.cpp, vLLM, LocalAI)', json_schema: 'json_schema, generisches Objekt (LM Studio, llama.cpp, vLLM)' };
   const sourceLabels = { credential_store: 'Windows Credential Manager', environment: 'Umgebungsvariable' };
   const endpointSources = {
     settings: 'globale Einstellung', environment: 'Umgebungsvariable REAPER_OLLAMA_URL',
-    default: 'Standard', official: 'offizieller Endpoint, nicht änderbar',
+    default: 'Standard', official: 'offizieller Endpoint, nicht änderbar', invalid: 'gespeicherter Endpoint ungültig',
   };
-  const providerLabels = { ollama: 'Ollama', openai: 'OpenAI', anthropic: 'Anthropic' };
+  const providerLabels = { ollama: 'Ollama', openai: 'OpenAI', anthropic: 'Anthropic', openai_compatible: 'OpenAI-compatible Local' };
   // Form fields of the provider parameters (provider_options); Ollama keeps its project columns.
   const fields = {
     openai: { max_output_tokens: ['oa-max-output-tokens', 'int'], reasoning_effort: ['oa-reasoning-effort', 'text'],
               temperature: ['oa-temperature', 'number'], top_p: ['oa-top-p', 'number'] },
     anthropic: { max_tokens: ['an-max-tokens', 'int'], effort: ['an-effort', 'text'], thinking: ['an-thinking', 'text'],
                  thinking_display: ['an-thinking-display', 'text'] },
+    openai_compatible: { temperature: ['oc-temperature', 'number'], top_p: ['oc-top-p', 'number'], max_tokens: ['oc-max-tokens', 'int'],
+                         response_format: ['oc-response-format', 'text'] },
   };
 
   // --- pure helpers (no DOM) ---
@@ -74,6 +79,10 @@
     if (/HTTP 402|quota|billing|spend/i.test(text)) return 'Kontingent oder Abrechnung beim Provider prüfen.';
     if (/HTTP 429|rate/i.test(text)) return 'Rate-Limit erreicht; später erneut versuchen.';
     if (/sent only to|endpoint must/i.test(text)) return 'Endpoint ist für diesen Provider nicht zulässig.';
+    if (/Invalid local endpoint|non-loopback/i.test(text)) return 'Nur Loopback-Endpunkte (localhost, 127.0.0.1, [::1]) mit Pfad /v1 sind zulässig; LAN- und Remote-Server sind nicht freigegeben.';
+    if (/redirected/i.test(text)) return 'Der lokale Server leitet um; Weiterleitungen werden nicht verfolgt. Die Basis-URL des Servers direkt angeben.';
+    if (/OpenAI-compatible Local server not reachable/i.test(text)) return 'Lokaler Server nicht erreichbar. Läuft der Server (z. B. LM Studio: Developer → Start Server) auf diesem Port?';
+    if (/does not offer GET \/v1\/models/i.test(text)) return 'Unter dieser Basis-URL gibt es kein /v1/models; Port und Pfad prüfen.';
     if (/timed out|failed:|connect|refused|10061|unreachable|getaddrinfo|Name or service/i.test(text)) return 'Endpoint nicht erreichbar. Läuft der Dienst (bei Ollama z. B. „ollama serve“)?';
     if (/HTTP 5\d\d|overloaded/i.test(text)) return 'Störung beim Provider; später erneut versuchen.';
     return '';
@@ -111,6 +120,7 @@
 
   function credentialText(credential) {
     if (!credential) return 'Keine Zugangsdaten erforderlich.';
+    if (credential.optional && !credential.configured) return `Kein lokaler API-Token (optional; nur nötig, wenn der lokale Server Authentifizierung verlangt; eigener Eintrag ${credential.env_var}, nie OPENAI_API_KEY).`;
     const parts = [credential.configured ? `API-Key konfiguriert · Quelle: ${sourceLabels[credential.source] || credential.source}` : `Kein API-Key konfiguriert (Windows Credential Manager oder ${credential.env_var})`];
     if (credential.stored && credential.environment) parts.push(`${credential.env_var} ist ebenfalls gesetzt, wird aber nicht verwendet, solange ein Key gespeichert ist`);
     if (credential.store_error) parts.push(`Credential-Store-Fehler: ${credential.store_error}`);
@@ -123,7 +133,7 @@
       const card = element('div', 'mcp-server'); const head = element('div', 'mcp-server-head'); const title = element('div', 'mcp-server-title');
       const check = element('span', 'mcp-badge', 'nicht geprüft');
       title.append(element('strong', '', provider.label), element('span', 'mcp-badge', locationLabels[provider.location] || provider.location),
-                   element('span', 'mcp-badge', provider.auth === 'api_key' ? 'API-Key' : 'ohne Zugangsdaten'), check);
+                   element('span', 'mcp-badge', provider.auth === 'api_key' ? 'API-Key' : provider.auth === 'optional_api_key' ? 'API-Key optional' : 'ohne Zugangsdaten'), check);
       head.append(title); card.append(head);
       const endpointRow = element('div', 'provider-row');
       if (provider.endpoint_editable) {
@@ -135,10 +145,15 @@
         endpointRow.append('Endpoint', element('code', '', provider.endpoint), element('small', 'muted', `(${endpointSources.official})`)); card.append(endpointRow);
       }
       const credential = provider.credential;
-      card.append(element('small', credential?.configured === false ? 'err' : 'muted', credentialText(credential)));
+      if (provider.provider === 'openai_compatible') card.append(element('small', 'muted', `Generischer Provider für lokale OpenAI-kompatible Server (LM Studio, llama.cpp-Server, vLLM, LocalAI, Jan): nur GET /v1/models und POST /v1/chat/completions. Nur Loopback-Endpunkte; keine Weiterleitungen, kein System-Proxy. Standard: ${provider.default_endpoint || 'http://127.0.0.1:1234/v1'}. Modelle werden nicht heruntergeladen, geladen oder getauscht.`));
+      card.append(element('small', credential?.configured === false && !credential.optional ? 'err' : 'muted', credentialText(credential)));
+      if (provider.provider === 'openai_compatible') {
+        if (credential?.configured) card.append(element('small', provider.token_endpoint === provider.endpoint ? 'muted' : 'err', provider.token_endpoint ? `Token gebunden an ${provider.token_endpoint}; er wird nur an diesen Endpoint gesendet${provider.token_endpoint === provider.endpoint ? '' : ' (nicht an den aktiven globalen Endpoint)'}. Beim Speichern wird der Token an den aktiven globalen Endpoint gebunden.` : `Token an keinen Endpoint gebunden und daher nicht verwendet${credential.source === 'environment' ? ' (REAPER_OPENAI_COMPATIBLE_TOKEN_ENDPOINT setzen)' : ''}.`));
+        card.append(element('small', 'muted', `${provider.billing_label || 'Local endpoint – external API costs not calculated.'} REAPER-AI kann nicht garantieren, dass ein selbst betriebener lokaler Proxy keine kostenpflichtigen externen Dienste aufruft.`));
+      }
       if (credential && storeInfo?.available) {
         const keyRow = element('div', 'provider-key'); const key = element('input');
-        key.type = 'password'; key.autocomplete = 'new-password'; key.spellcheck = false; key.placeholder = `${provider.label} API-Key`; key.setAttribute('aria-label', `${provider.label} API-Key`);
+        key.type = 'password'; key.autocomplete = 'new-password'; key.spellcheck = false; key.placeholder = provider.provider === 'openai_compatible' ? 'Lokaler API-Token (optional)' : `${provider.label} API-Key`; key.setAttribute('aria-label', `${provider.label} API-Key`);
         keyRow.append(key, button(credential.stored ? 'Key ersetzen' : 'Key speichern', () => saveKey(provider, key)));
         if (credential.stored) keyRow.append(button('Key entfernen', () => removeKey(provider), 'secondary danger'));
         card.append(keyRow);
@@ -271,7 +286,7 @@
       const data = await request(`/models?provider=${encodeURIComponent(provider.provider)}`);
       badge.textContent = 'erreichbar'; badge.className = 'mcp-badge ok';
       result.className = 'ok';
-      result.textContent = `${provider.auth === 'api_key' ? 'API-Key akzeptiert (Modellliste des API-Keys) · ' : ''}${data.models.length} Modell(e) unter ${data.endpoint}. Nur die Modellliste wurde abgerufen (keine Generierung, keine Kosten); das ist keine praktische Coding-Abnahme.`;
+      result.textContent = `${provider.auth === 'api_key' ? 'API-Key akzeptiert (Modellliste des API-Keys) · ' : ''}${data.models.length} Modell(e) unter ${data.endpoint}${data.models.length ? '' : ' (der Server meldet kein Modell: Modell im Server bereitstellen)'}. Nur die Modellliste wurde abgerufen (keine Generierung, keine Kosten); das ist keine praktische Coding-Abnahme.`;
       const summary = element('summary', '', 'Verfügbare Modelle'); const ul = element('ul', 'provider-models');
       for (const name of data.models) ul.appendChild(element('li', '', name));
       models.replaceChildren(summary, ul); models.hidden = !data.models.length;
@@ -285,9 +300,9 @@
     select.value = items.some(item => item.provider === value) ? value : 'ollama';
   }
 
-  function fillSelect(id, values) {
+  function fillSelect(id, values, empty = '(Modell-Standard)', labels = {}) {
     const select = $(id); const current = select.value;
-    select.replaceChildren(new Option('(Modell-Standard)', ''), ...(values || []).map(value => new Option(value, value)));
+    select.replaceChildren(new Option(empty, ''), ...(values || []).map(value => new Option(labels[value] || value, value)));
     select.value = [...select.options].some(option => option.value === current) ? current : '';
   }
   function renderParameterChoices() {
@@ -295,6 +310,7 @@
     fillSelect('an-effort', byId.anthropic?.parameters?.effort);
     fillSelect('an-thinking', byId.anthropic?.parameters?.thinking);
     fillSelect('an-thinking-display', byId.anthropic?.parameters?.thinking_display);
+    fillSelect('oc-response-format', byId.openai_compatible?.parameters?.response_format, '(keins – nur Prompt und lokale JSON-Prüfung)', responseFormatLabels);
   }
 
   // Load the parameter fields of one provider from saved options, or clear them.
@@ -321,22 +337,22 @@
   function changeProvider() {
     const provider = formProvider(); const same = savedProject?.provider === provider;
     for (const name of Object.keys(fields)) setParameterFields(name, same && name === provider ? savedProject.provider_options : {});
-    $('project-endpoint').value = same && provider === 'ollama' ? savedProject?.provider_endpoint || '' : '';
+    $('project-endpoint').value = same && localProviders.includes(provider) ? savedProject?.provider_endpoint || '' : '';
     $('project-auth').value = same && provider === 'openai' ? savedProject.provider_auth || 'api_key' : 'api_key';
     applyProviderToForm();
-    const note = savedProject && !same && savedProject.provider === 'ollama' && savedProject.provider_endpoint && provider !== 'ollama'
-      ? ` Der projektspezifische Ollama-Endpoint ${savedProject.provider_endpoint} wird beim Speichern entfernt.` : '';
+    const note = savedProject && !same && savedProject.provider_endpoint
+      ? ` Der projektspezifische ${label(savedProject.provider)}-Endpoint ${savedProject.provider_endpoint} wird beim Speichern entfernt.` : '';
     loadModelList(same ? savedProject.model : '').then(() => { if (savedProject && !same) info('model-status', `${$('model-status').textContent} Provider geändert: Modell auswählen und „Projekt speichern“ klicken, erst dann gilt die Änderung.${note}`, $('model-status').className); });
   }
 
   function applyProviderToForm() {
     const provider = formProvider(); const item = byId[provider];
     for (const box of document.querySelectorAll('[data-provider-params]')) box.hidden = box.dataset.providerParams !== provider;
-    $('project-endpoint-field').hidden = provider !== 'ollama';
+    $('project-endpoint-field').hidden = !localProviders.includes(provider);
     $('project-auth-field').hidden = provider !== 'openai';
     const auth = formAuth(); const allowed = supportedOptions(item, auth || 'api_key');
     for (const label of document.querySelectorAll('[data-oa-option]')) label.hidden = !allowed.includes(label.dataset.oaOption);
-    $('project-endpoint').placeholder = `Globaler Standard: ${byId.ollama?.endpoint || 'http://127.0.0.1:11434'}`;
+    $('project-endpoint').placeholder = `Globaler Standard: ${byId[provider]?.endpoint || (provider === 'openai_compatible' ? 'http://127.0.0.1:1234/v1' : 'http://127.0.0.1:11434')}`;
     const note = $('provider-cloud-note'); note.hidden = item?.location !== 'cloud';
     const billing = auth === 'chatgpt'
       ? `Abrechnung: ${billingLabels.chatgpt_plan}. Jede Modellanfrage verbraucht ChatGPT-Kontingent des angemeldeten Kontos; ist es erschöpft, endet der Run (kein automatischer Wechsel auf einen API-Key). Keine Anzeige von API-Kosten.`
@@ -362,6 +378,7 @@
     if (provider === 'openai') reasoningChoices(model);
     if (provider === 'openai' && formAuth() === 'chatgpt') notes.push('Sign in with ChatGPT (Preview): Max Output Tokens, Temperatur und Top P werden in diesem Modus nicht unterstützt und daher nicht angeboten. Antworten werden gestreamt (store: false, stream: true); eine Entscheidung gilt erst nach vollständig abgeschlossenem Stream und lokaler JSON-Prüfung. Die Modellliste ist die des angemeldeten ChatGPT-Kontos.');
     else if (provider === 'openai') notes.push('Leere Felder verwenden den Modell-Standard. Welche Werte ein Modell akzeptiert, prüft die OpenAI-API selbst (abgelehnte Werte beenden den Run mit „invalid_request“). Die Modellliste von OpenAI meldet keine Fähigkeiten.');
+    if (provider === 'openai_compatible') notes.push('Lokaler OpenAI-kompatibler Server (Chat Completions, nicht gestreamt, ohne Tools). Leere Felder verwenden den Server-Standard. Antwortformat: ohne Angabe wird keins gesendet (funktioniert mit jedem kompatiblen Server); LM Studio unterstützt json_schema, llama.cpp und vLLM json_object und json_schema. Ein nicht unterstütztes Format lehnt der Server ab; es gibt keinen automatischen Wechsel. Reasoning-Text wird getrennt angezeigt und nie als Entscheidung gewertet. Kontextgröße verwaltet der Server. Local endpoint – external API costs not calculated.');
     if (provider === 'anthropic') {
       notes.push('Temperature, Top P und Top K gibt es in der verwendeten API-Version 2026-10-21 nicht mehr. Leere Felder verwenden den Modell-Standard; Max Tokens ist Pflicht (Standard 16000, Thinking zählt mit).');
       const caps = modelList.provider === 'anthropic' ? modelList.capabilities?.[model] : null;
@@ -380,7 +397,7 @@
   }
 
   async function loadModelList(desired) {
-    const provider = formProvider(); const endpoint = provider === 'ollama' ? $('project-endpoint').value.trim() : '';
+    const provider = formProvider(); const endpoint = localProviders.includes(provider) ? $('project-endpoint').value.trim() : '';
     const auth = formAuth(); const source = auth === 'chatgpt' ? `${label(provider)} (ChatGPT-Konto)` : label(provider);
     const select = $('model'); const token = ++loadToken;
     select.disabled = true; info('model-status', `Modelle von ${source} werden geladen …`, 'muted');
@@ -418,9 +435,17 @@
     if (!unchanged && !(modelList.provider === provider && modelList.auth === auth && modelList.models.includes(model))) throw Error(`Modell „${model}“ ist bei ${label(provider)}${auth === 'chatgpt' ? ' (ChatGPT-Konto)' : ''} nicht verfügbar`);
     const allowed = provider === 'openai' ? supportedOptions(byId.openai, auth) : null;
     const values = {}; for (const [key, [id]] of Object.entries(fields[provider] || {})) if (!allowed || allowed.includes(key)) values[key] = $(id).value;
+    // A model change keeps no setting the Models API reports as unsupported for the new model (L07).
+    if (provider === 'anthropic' && modelList.provider === 'anthropic') {
+      for (const group of ['effort', 'thinking']) {
+        if (values[group] && supported(modelList.capabilities, model, group, values[group]) === false) throw Error(`${group} „${values[group]}“ wird von ${model} laut Models API nicht unterstützt`);
+      }
+      const limit = modelList.capabilities?.[model]?.max_tokens;
+      if (limit && Number(values.max_tokens) > limit) throw Error(`Max Tokens ${values.max_tokens} übersteigt das gemeldete Maximum von ${model} (${limit})`);
+    }
     const timeout = Number($('timeout').value);
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) throw Error('Run-Zeitbudget muss zwischen 1 und 3600 Sekunden liegen');
-    return { provider, model, provider_endpoint: provider === 'ollama' ? $('project-endpoint').value.trim() : '',
+    return { provider, model, provider_endpoint: localProviders.includes(provider) ? $('project-endpoint').value.trim() : '',
              provider_auth: auth || '', provider_options: providerOptions(provider, values), run_timeout_seconds: timeout };
   }
 
@@ -433,7 +458,7 @@
     $('provider-reload').addEventListener('click', loadProviders);
   }
 
-  const api = { providerOptions, errorHint, supported, providerLabels, supportedOptions, chatgptText, billingLabels };
+  const api = { providerOptions, errorHint, supported, providerLabels, supportedOptions, chatgptText, billingLabels, localProviders };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else Object.assign(root, { Providers: { ...api, loadProviders, fillProjectModel, loadModelList, projectModelPayload, formProvider, setup } });
 })(typeof window !== 'undefined' ? window : globalThis);

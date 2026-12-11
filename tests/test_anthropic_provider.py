@@ -146,6 +146,9 @@ class AnthropicProviderTests(unittest.TestCase):
             (error(400, "invalid_request_error", '"thinking.type.disabled" is not supported for this model.'),
              "invalid_request", "fail"),
             (error(402, "billing_error"), "quota", "fail"),
+            # v1.2.4 Phase C: the credit refusal observed in Phase B (sanitized); other 400s stay invalid_request.
+            (error(400, "invalid_request_error", "Your credit balance is too low to access the Anthropic API. Please "
+                   "go to Plans & Billing to upgrade or purchase credits."), "quota", "fail"),
             (error(429, "rate_limit_error", code="enforced_spend_limit_reached"), "quota", "fail"),
             (error(429, "rate_limit_error", headers={"retry-after": "7"}), "rate_limit", "retry"),
             (error(529, "overloaded_error"), "server", "retry"),
@@ -242,7 +245,8 @@ class AnthropicProviderTests(unittest.TestCase):
                                       "effort": {"supported": True, "low": {"supported": True},
                                                  "max": {"supported": False}}}}], "has_more": True,
                         "first_id": "claude-a", "last_id": "claude-a"}
-            return httpx.Response(200, json=page)
+            return httpx.Response(200, json=page, headers={"anthropic-organization-id": "org-test",
+                                                           "anthropic-workspace-id": "wrkspc_test"})
 
         with anthropic_api(handler, []):
             # L05: reported limits and explicit thinking/effort support reach the GUI; absent means unknown.
@@ -270,7 +274,7 @@ class AnthropicProviderTests(unittest.TestCase):
 
         snapshot = {"max_tokens": 16_000, **options}
         with patch.object(api, "_is_windows", return_value=True), \
-                patch.object(api, "_installed_models", return_value=["claude-a", "claude-b"]), \
+                patch.object(api, "_installed_models", side_effect=lambda *a, account=None, **k: (account.update(organization="org-test/wrkspc_test") if account is not None else None) or ["claude-a", "claude-b"]), \
                 patch.object(api, "_refresh_index"), \
                 patch.object(api.subprocess, "Popen", side_effect=fake_popen), patch.object(api.threading, "Thread"):
             run = api.start_run(api.StartRequest(project_id=project["project_id"], task="Inspect"))
@@ -299,6 +303,109 @@ class AnthropicProviderTests(unittest.TestCase):
         self.assertNotIn(KEY, path.read_bytes().decode("utf-8", "ignore"))
         for suffix in ("", "-shm", "-wal"):
             Path(str(path) + suffix).unlink(missing_ok=True)
+
+    def test_recovery_stays_on_the_api_key_organization(self):
+        # v1.2.4 (L12): a replaced key of the same organization resumes; a key of another
+        # organization, or one whose organization is not confirmed, never moves the run's billing.
+        path = Path(isolated_data.DATA_DIR) / f".reaper-ai-test-{uuid.uuid4().hex}.sqlite3"
+        saved = (api._store, api._runs, api._active, api._procs)
+        api._store, api._runs, api._active, api._procs = Store(path), {}, None, {}
+        self.addCleanup(lambda: setattr(api, "_store", saved[0]) or setattr(api, "_runs", saved[1])
+                        or setattr(api, "_active", saved[2]) or setattr(api, "_procs", saved[3]))
+        project = api.create_project(api.ProjectCreateRequest(
+            name="Claude org", workspace=isolated_data.DATA_DIR, model="claude-a", provider="anthropic"))
+        organization = {"value": "org-aaaa-1111", "workspace": "wrkspc_a"}
+        listed_with = []
+
+        def handler(request):
+            listed_with.append(request.headers["authorization"])
+            headers = {"anthropic-organization-id": organization["value"]} if organization["value"] else {}
+            if organization["workspace"]:
+                headers["anthropic-workspace-id"] = organization["workspace"]
+            return httpx.Response(200, headers=headers, json={"data": [{"type": "model", "id": "claude-a"}],
+                                                               "has_more": False})
+
+        envs = []
+
+        class Process:
+            pid = 4321
+
+        def fake_popen(*args, **kwargs):
+            envs.append(kwargs["env"])
+            return Process()
+
+        def interrupt(run_id):
+            api._store.update_run_status(run_id, "interrupted")
+            api._runs, api._active = {}, None
+
+        with anthropic_api(handler, []), patch.object(api, "_refresh_index"), \
+                patch.object(api.subprocess, "Popen", side_effect=fake_popen), patch.object(api.threading, "Thread"):
+            run = api.start_run(api.StartRequest(project_id=project["project_id"], task="Inspect"))
+            self.assertEqual(api._store.get_run(run["run_id"])["provider_account"], "org-aaaa-1111/wrkspc_a")
+            # The identity check and the engine use the same key read (B0).
+            self.assertEqual(listed_with[-1], f"Bearer {envs[-1]['ANTHROPIC_API_KEY']}")
+            self.assertNotIn("REAPER_PROVIDER_ACCOUNT", envs[-1])
+            interrupt(run["run_id"])
+            api._store.save_checkpoint(run["run_id"], stage="agent_observe", next_stage="agent_decide",
+                                       state={"workspace": run["workspace"], "agent": {"observations": []}},
+                                       stage_result={"status": "agent_observed"})
+            for other, workspace, expected in (("org-bbbb-2222", "wrkspc_a", "belongs to org-bbbb-2222/wrkspc_a"),
+                                               ("org-aaaa-1111", "wrkspc_b", "belongs to org-aaaa-1111/wrkspc_b"),
+                                               ("org-aaaa-1111", None, "could not be confirmed"),
+                                               (None, "wrkspc_a", "could not be confirmed")):
+                organization["value"], organization["workspace"] = other, workspace
+                with self.subTest(organization=other), self.assertRaises(api.HTTPException) as refused:
+                    api.resume_run(run["run_id"])
+                self.assertEqual(refused.exception.status_code, 422)
+                self.assertIn(expected, refused.exception.detail)
+            self.assertEqual(len(envs), 1)  # nothing was started on another organization
+            # A run without a recorded account (before v1.2.4) is never resumed on the current key.
+            def set_account(value):
+                with api._store._connect() as connection:
+                    connection.execute("UPDATE runs SET provider_account = ? WHERE run_id = ?", (value, run["run_id"]))
+
+            set_account(None)
+            organization["value"], organization["workspace"] = "org-aaaa-1111", "wrkspc_a"
+            with self.assertRaises(api.HTTPException) as legacy:
+                api.resume_run(run["run_id"])
+            self.assertIn("no confirmed API account", legacy.exception.detail)
+            self.assertEqual(len(envs), 1)
+            set_account("org-aaaa-1111/wrkspc_a")
+            with patch.dict(providers._credentials, {"ANTHROPIC_API_KEY": KEY + "-rotated"}):
+                api.resume_run(run["run_id"])
+        self.assertEqual(envs[-1]["ANTHROPIC_API_KEY"], KEY + "-rotated")
+        self.assertNotIn(KEY, path.read_bytes().decode("utf-8", "ignore"))
+        for suffix in ("", "-shm", "-wal"):
+            Path(str(path) + suffix).unlink(missing_ok=True)
+
+
+    def test_run_start_refuses_parameters_the_model_list_reports_unsupported(self):
+        # B0 (L07): a setting saved before the GUI guard (or through the API) is checked at run start
+        # against the capabilities of the same model-list request; nothing is started or sent.
+        path = Path(isolated_data.DATA_DIR) / f".reaper-ai-test-{uuid.uuid4().hex}.sqlite3"
+        saved = (api._store, api._runs, api._active, api._procs)
+        api._store, api._runs, api._active, api._procs = Store(path), {}, None, {}
+        self.addCleanup(lambda: setattr(api, "_store", saved[0]) or setattr(api, "_runs", saved[1])
+                        or setattr(api, "_active", saved[2]) or setattr(api, "_procs", saved[3]))
+        project = api.create_project(api.ProjectCreateRequest(
+            name="Legacy", workspace=isolated_data.DATA_DIR, model="claude-sonnet-5-5", provider="anthropic",
+            provider_options={"thinking": "disabled", "max_tokens": 200_000}))
+        model = {"type": "model", "id": "claude-sonnet-5-5", "max_tokens": 128000, "capabilities": {
+            "thinking": {"supported": True, "types": {"adaptive": {"supported": True}, "disabled": {"supported": False}}},
+            "effort": {"supported": True, "max": {"supported": True}}}}
+
+        def handler(request):
+            return httpx.Response(200, json={"data": [model], "has_more": False}, headers={
+                "anthropic-organization-id": "org-a", "anthropic-workspace-id": "wrkspc_a"})
+
+        with anthropic_api(handler, []), patch.object(api, "_refresh_index"), \
+                patch.object(api.subprocess, "Popen") as popen, patch.object(api.threading, "Thread"):
+            with self.assertRaises(api.HTTPException) as refused:
+                api.start_run(api.StartRequest(project_id=project["project_id"], task="Inspect"))
+            self.assertEqual(refused.exception.status_code, 422)
+            self.assertIn("thinking 'disabled'", refused.exception.detail)
+            self.assertIn("max_tokens 200000", refused.exception.detail)
+            popen.assert_not_called()
 
 
 if __name__ == "__main__":

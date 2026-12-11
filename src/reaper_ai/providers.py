@@ -5,8 +5,8 @@
 Sentinel builds one ``ModelRequest`` per decision and receives one
 ``ModelResponse``. A provider translates that contract into its own wire
 protocol and maps transport and protocol failures onto ``ProviderError``.
-Ollama is the default provider; OpenAI (Responses API) and Anthropic (Messages API) are
-selected explicitly.
+Ollama is the default provider; OpenAI (Responses API), Anthropic (Messages API), and local
+OpenAI-compatible servers (Chat Completions, L15) are selected explicitly.
 
 Provider credentials come from two sources (L05): a key the user saved through the GUI in the
 operating system's credential store (``credential_store``; Windows Credential Manager), which
@@ -19,9 +19,11 @@ a run uses receives its own credential (``credential_environment()``), resolved 
 This prevents unintended inheritance, not access by tools that run with the user's rights.
 """
 
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field
@@ -34,8 +36,9 @@ from reaper_ai import chatgpt_auth, credential_store
 
 DEFAULT_PROVIDER = "ollama"
 MAX_REPLY_CHARS = 80_000
-# Official API-key variables of the cloud providers (OpenAI: L03; Anthropic: L04).
-CREDENTIAL_ENV_VARS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+# Official API-key variables of the cloud providers (OpenAI: L03; Anthropic: L04) and the optional key of a
+# local OpenAI-compatible server (L15).
+CREDENTIAL_ENV_VARS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_COMPATIBLE_API_KEY")
 _credentials: dict[str, str] = {}
 # Only the API process reads the OS credential store; the engine gets its one key from the API.
 _store_enabled = False
@@ -106,7 +109,12 @@ def credential_environment(provider_id: str, auth: str | None = None) -> dict[st
     """
     if provider_id == OpenAIProvider.provider_id and validate_auth(provider_id, auth) == "chatgpt":
         return {}
-    name = _PROVIDERS[provider_id].credential_env if provider_id in _PROVIDERS else None
+    if provider_id == OpenAICompatibleProvider.provider_id and validate_auth(provider_id, auth) is None:
+        # L15: a local server without authentication receives no token. Whether a configured token
+        # belongs to the run's endpoint is decided by the API (endpoint binding), never here.
+        return {}
+    cls = _PROVIDERS.get(provider_id)
+    name = cls.credential_env if cls is not None else None
     if name is None:
         return {}
     value = credential(name)
@@ -139,7 +147,12 @@ def redact(text: str) -> str:
 
 
 def validate_endpoint(provider_id: str, endpoint: str | None) -> str | None:
-    """Accept an optional http(s) base URL without user information, query, or fragment."""
+    """Accept an optional http(s) base URL without user information, query, or fragment.
+
+    Local OpenAI-compatible servers (L15) use the stricter loopback-only ``validate_local_endpoint``.
+    """
+    if provider_id == OpenAICompatibleProvider.provider_id:
+        return validate_local_endpoint(provider_id, endpoint.strip() if endpoint and endpoint.strip() else None)
     if endpoint is None or not endpoint.strip():
         return None
     value = endpoint.strip().rstrip("/")
@@ -274,11 +287,19 @@ class ProviderError(RuntimeError):
         self.thinking = ""
         # Token usage the provider reported for a call that still failed (e.g. an incomplete response).
         self.usage: dict[str, int | None] | None = None
+        # v1.2.4 Phase C: the provider answered with a complete error response that refuses the request for
+        # billing reasons (no credit, spend or usage limit reached), so no paid inference took place and the
+        # call's cost reservation may be released. Never set for timeouts, network errors, interrupted
+        # requests, or any other status.
+        self.rejected_before_inference = False
 
     def details(self) -> dict[str, Any]:
         """The redacted, persistable description of the failure (events, results, provider_calls)."""
-        return {"provider": self.provider, "kind": self.kind, "code": self.code, "status_code": self.status_code,
-                "disposition": self.disposition, "message": str(self)[:500]}
+        details = {"provider": self.provider, "kind": self.kind, "code": self.code, "status_code": self.status_code,
+                   "disposition": self.disposition, "message": str(self)[:500]}
+        if self.rejected_before_inference:
+            details["rejected_before_inference"] = True
+        return details
 
 
 class ProviderTimeout(ProviderError):
@@ -437,6 +458,10 @@ def _retry_after(response: httpx.Response) -> float | None:
     return value if value >= 0 else None
 
 
+_CREDIT_TOO_LOW = re.compile(r"(?i)\byour credit balance is too low\b")
+_ORGANIZATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
 class _CloudProvider:
     """Shared transport of the cloud providers: one official endpoint, its own credential, no redirects.
 
@@ -449,6 +474,10 @@ class _CloudProvider:
     auth = "api_key"
     credential_env = ""
     official_endpoint = ""
+    # Documented response headers naming the organization that owns the API key and, where the
+    # provider reports one, the workspace the key resolved to (v1.2.4, L12).
+    organization_header = ""
+    workspace_header = ""
 
     def __init__(self, base_url: str | None = None):
         if base_url is not None and base_url.rstrip("/") != self.official_endpoint:
@@ -456,9 +485,27 @@ class _CloudProvider:
                                 f"{self.label} credentials are sent only to {self.official_endpoint}; "
                                 f"other or {self.label}-compatible endpoints are not supported", disposition="fail")
         self.base_url = self.official_endpoint
+        # The organization (and workspace) the last successful response named; account references,
+        # not credentials.
+        self.organization: str | None = None
+        self.workspace: str | None = None
+        # A key read once by the caller: the identity check and the run's engine then use the same
+        # credential, even if the stored key is changed in between (v1.2.4, L12).
+        self.pinned_key: str | None = None
+
+    @property
+    def account_reference(self) -> str | None:
+        """The confirmed account of the key: ``<organization>`` or ``<organization>/<workspace>``.
+
+        None when a documented identity header is missing: an unconfirmed identity is never
+        recorded as if it were confirmed.
+        """
+        if not self.organization or (self.workspace_header and not self.workspace):
+            return None
+        return f"{self.organization}/{self.workspace}" if self.workspace_header else self.organization
 
     def _key(self) -> str:
-        key = credential(self.credential_env)
+        key = self.pinned_key or credential(self.credential_env)
         if key is None:
             raise ProviderError(self.provider_id, "configuration", missing_credential_message(self.credential_env),
                                 disposition="fail")
@@ -484,6 +531,11 @@ class _CloudProvider:
                                 disposition="retry") from exc
         if not response.is_success:
             raise self._http_error(response, action)
+        identity = []
+        for header in (self.organization_header, self.workspace_header):
+            value = response.headers.get(header, "").strip() if header else ""
+            identity.append(value if _ORGANIZATION_ID.fullmatch(value) else None)
+        self.organization, self.workspace = identity
         try:
             payload = response.json()
         except ValueError as exc:
@@ -516,8 +568,11 @@ class OpenAIProvider(_CloudProvider):
     provider_id = "openai"
     label = "OpenAI"
     credential_env = "OPENAI_API_KEY"
-    # Credentials go only to this official endpoint; OpenAI-compatible servers are L15.
+    # Credentials go only to this official endpoint; local OpenAI-compatible servers are the separate
+    # provider openai_compatible (L15). This provider never accepts another endpoint.
     official_endpoint = "https://api.openai.com/v1"
+    # "The organization associated with the request" (API reference, debugging requests).
+    organization_header = "openai-organization"
     thinking_source = "separate thinking text (reasoning content is not requested)"
     auth_methods = ("api_key", "chatgpt")
     # Billing of each authentication method; plan usage is never priced as API usage.
@@ -650,8 +705,12 @@ class OpenAIProvider(_CloudProvider):
             kind, disposition = "server", "retry"
         else:
             kind, disposition = "other", "fail"
-        return ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
-                             retry_after=_retry_after(response), code=code or error_type or None)
+        error = ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
+                              retry_after=_retry_after(response), code=code or error_type or None)
+        # Documented billing refusals (429 credit_balance_exhausted, spend and usage limits): the request was
+        # not admitted, so no inference ran (v1.2.4 Phase C). Plan-usage limits of ChatGPT are not API billing.
+        error.rejected_before_inference = kind == "quota" and status == 429 and self.auth_method == "api_key"
+        return error
 
     @staticmethod
     def _chatgpt_hint(kind: str) -> str:
@@ -895,6 +954,12 @@ class AnthropicProvider(_CloudProvider):
     credential_env = "ANTHROPIC_API_KEY"
     # Credentials go only to this official endpoint.
     official_endpoint = "https://api.anthropic.com/v1"
+    # The organization that owns the API key (API overview, response headers).
+    organization_header = "anthropic-organization-id"
+    # "The ID of the workspace that the request's credential resolved to" (present also for the
+    # default workspace). OpenAI documents no project response header, so OpenAI binds the
+    # organization only.
+    workspace_header = "anthropic-workspace-id"
     api_version = "2026-10-21"
     thinking_source = "thinking text (set thinking adaptive with thinking_display summarized to receive it)"
     efforts = ("low", "medium", "high", "xhigh", "max")
@@ -967,9 +1032,13 @@ class AnthropicProvider(_CloudProvider):
         request_id = request_id or response.headers.get("request-id")
         if isinstance(request_id, str) and request_id:
             detail += f" (request_id {request_id})"
+        # Observed in Phase B (run 400ee6b1dd7f): HTTP 400 invalid_request_error "Your credit balance is too low
+        # to access the Anthropic API." The Errors page does not document this case, so only this exact wording
+        # counts as a credit refusal; every other 400 stays invalid_request (v1.2.4 Phase C).
+        credit = status == 400 and error_type == "invalid_request_error" and _CREDIT_TOO_LOW.search(message)
         if status == 401:
             kind, disposition = "authentication", "fail"
-        elif status == 402 or code in self._QUOTA_CODES:
+        elif status == 402 or code in self._QUOTA_CODES or credit:
             kind, disposition = "quota", "fail"
         elif status == 403 or code == "organization_on_hold":
             kind, disposition = "permission", "fail"
@@ -989,8 +1058,13 @@ class AnthropicProvider(_CloudProvider):
             kind, disposition = "other", "fail"
         if disposition == "retry" and response.headers.get("x-should-retry", "").lower() == "false":
             disposition = "fail"
-        return ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
-                             retry_after=_retry_after(response), code=code or error_type or None)
+        error = ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
+                              retry_after=_retry_after(response), code=code or ("credit_balance_too_low" if credit
+                                                                                  else error_type) or None)
+        # Billing refusals (402 billing_error, documented spend-limit codes, the observed credit-balance 400):
+        # the request was not admitted, so no inference ran (v1.2.4 Phase C).
+        error.rejected_before_inference = kind == "quota"
+        return error
 
     def list_models(self, timeout: float = 10.0) -> list[str]:
         """Model IDs the key can use (``GET /v1/models``, active and deprecated models, all pages).
@@ -1121,8 +1195,352 @@ class AnthropicProvider(_CloudProvider):
                              info=info, **usage)
 
 
+class OpenAICompatibleProvider:
+    """A local OpenAI-compatible inference server (L15): ``GET /v1/models``, ``POST /v1/chat/completions``.
+
+    One generic provider for LM Studio (primary target), llama.cpp server, vLLM, LocalAI, Jan, and other
+    servers that actually implement these two endpoints; there are no per-server code paths. For L15 only
+    loopback endpoints are accepted (``validate_local_endpoint``): ``localhost`` must resolve to loopback
+    addresses only, redirects are never followed, and system proxy settings are ignored, so a local
+    request (and an optional local API key) cannot reach another host.
+
+    The request carries Sentinel's system prompt and full decision context, the explicit model ID,
+    ``stream: false``, and no tools, functions, or server-side agents. The decision is read only from
+    ``message.content``; separate reasoning (``reasoning_content``/``reasoning`` or one leading
+    ``<think>…</think>`` block) is kept as thinking text and never parsed as the decision. The answer is
+    validated locally with ``parse_decision`` (one Markdown code fence is accepted). ``response_format``
+    is an explicit project setting: unset sends none (works with every compatible server; the prompt
+    and local validation decide), ``json_object`` (llama.cpp, vLLM, LocalAI), or ``json_schema`` with a
+    generic, non-strict object schema (LM Studio, llama.cpp, vLLM). Nothing is retried with another format.
+    Model management (download, load, unload) stays with the server.
+    """
+
+    provider_id = "openai_compatible"
+    label = "OpenAI-compatible Local"
+    location = "local"
+    auth = "optional_api_key"
+    # Optional local bearer token, only for servers started with authentication (e.g. LM Studio "Require
+    # authentication", llama.cpp/vLLM --api-key). Its own credential, never OPENAI_API_KEY. A token is bound to
+    # one endpoint (api._local_token) and sent only there; the provider never reads it by itself.
+    credential_env = "OPENAI_COMPATIBLE_API_KEY"
+    credential_optional = True
+    # Non-secret binding of a token taken from the environment (a GUI-saved token is bound when saved).
+    token_endpoint_env = "REAPER_OPENAI_COMPATIBLE_TOKEN_ENDPOINT"
+    # The recorded authentication mode of a run that sends a token.
+    token_auth = "bearer_token"
+    default_endpoint = "http://127.0.0.1:1234/v1"
+    thinking_source = "reasoning_content, reasoning, or a leading <think> block"
+    response_formats = ("json_object", "json_schema")
+    default_options: dict[str, Any] = {}
+    _SUPPORTED = "temperature, top_p, max_tokens, response_format"
+    # Generic schema: any JSON object. Sentinel's free-form action.args cannot be described strictly.
+    _OBJECT_SCHEMA = {"name": "sentinel_decision", "strict": False, "schema": {"type": "object"}}
+
+    def __init__(self, base_url: str | None = None, auth: str | None = None):
+        self.base_url = validate_local_endpoint(self.provider_id, base_url) or self.default_endpoint
+        # None (no authentication) or ``bearer_token``; recorded with the run, never switched.
+        self.token_mode = auth
+        # The token for exactly this endpoint, set by the caller after the binding check (API) or from the
+        # run's own environment (engine); never read from the credential store or environment here.
+        self.pinned_key: str | None = None
+
+    @classmethod
+    def validate_options(cls, options: Any) -> dict[str, Any]:
+        """The small common parameter set; everything else is rejected, nothing is added silently."""
+        if not isinstance(options, dict):
+            raise ProviderError(cls.provider_id, "configuration", "OpenAI-compatible parameters must be an object")
+        unknown = sorted(set(options) - {"temperature", "top_p", "max_tokens", "response_format"})
+        if unknown:
+            raise ProviderError(cls.provider_id, "configuration",
+                                f"Unsupported OpenAI-compatible parameters: {', '.join(unknown)} "
+                                f"(supported: {cls._SUPPORTED})")
+        result: dict[str, Any] = {}
+        for key, value in options.items():
+            if value is None or value == "":
+                continue
+            number = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if key == "temperature" and not (number and 0 <= value <= 2):
+                raise ProviderError(cls.provider_id, "configuration", "temperature must be between 0 and 2")
+            if key == "top_p" and not (number and 0 < value <= 1):
+                raise ProviderError(cls.provider_id, "configuration", "top_p must be greater than 0 and at most 1")
+            if key == "max_tokens" and not (isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+                raise ProviderError(cls.provider_id, "configuration", "max_tokens must be an integer >= 1")
+            if key == "response_format" and value not in cls.response_formats:
+                raise ProviderError(cls.provider_id, "configuration",
+                                    f"response_format must be one of {', '.join(cls.response_formats)} "
+                                    "(or unset: no response_format is sent)")
+            result[key] = value
+        return result
+
+    def model_options(self, configured: Any) -> dict[str, Any]:
+        """Project (``provider_options``) or run snapshot -> the parameters this run sends."""
+        if isinstance(configured, dict) and isinstance(configured.get("provider_options"), dict):
+            configured = configured["provider_options"]
+        return self.validate_options(configured if isinstance(configured, dict) else {})
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"User-Agent": f"reaper-ai/{_version}"}
+        if self.token_mode == self.token_auth and not self.pinned_key:
+            raise ProviderError(self.provider_id, "configuration",
+                                "This run uses a local bearer token, but none is available for its endpoint",
+                                disposition="fail")
+        if self.pinned_key:
+            headers["Authorization"] = f"Bearer {self.pinned_key}"
+        return headers
+
+    def _http_error(self, response: httpx.Response, action: str) -> ProviderError:
+        status = response.status_code
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, str):
+            error = {"message": error}
+        error = error if isinstance(error, dict) else {}
+        message = error.get("message") if isinstance(error.get("message"), str) else response.text[:500]
+        code = str(error.get("code") or error.get("type") or "")
+        detail = f"{self.label} {action} failed with HTTP {status}" + (f" ({code})" if code else "") + f": {message}"
+        lowered = message.lower()
+        if 300 <= status < 400:
+            # Redirects are never followed: the request (and an optional key) stays on the configured host.
+            kind, disposition = "configuration", "fail"
+            detail = (f"{self.label} {action} was redirected (HTTP {status}); redirects are not followed. "
+                      f"Configure the server's own base URL (ending in /v1)")
+        elif status == 401:
+            kind, disposition = "authentication", "fail"
+        elif status == 403:
+            kind, disposition = "permission", "fail"
+        elif status == 404 and action == "models request":
+            kind, disposition = "configuration", "fail"
+            detail += " – the server does not offer GET /v1/models at this base URL"
+        elif status == 404 or "model" in lowered and ("not found" in lowered or "not loaded" in lowered
+                                                       or "does not exist" in lowered):
+            kind, disposition = "model_unavailable", "fail"
+        elif status in (400, 413, 422) and "context" in lowered and ("length" in lowered or "exceed" in lowered
+                                                                       or "window" in lowered or "size" in lowered):
+            kind, disposition = "context_overflow", "fail"
+        elif status in (400, 413, 422):
+            kind, disposition = "invalid_request", "fail"
+        elif status == 429:
+            kind, disposition = "rate_limit", "retry"
+        elif status in (408, 409) or status >= 500:
+            kind, disposition = "server", "retry"
+        else:
+            kind, disposition = "other", "fail"
+        return ProviderError(self.provider_id, kind, detail, status_code=status, disposition=disposition,
+                             retry_after=_retry_after(response), code=code or None)
+
+    def _send(self, method: str, path: str, timeout: float, action: str, body: dict | None = None) -> dict:
+        _require_loopback_resolution(self.provider_id, self.base_url)
+        try:
+            # No redirects and no proxy from the environment: the request stays on the loopback endpoint.
+            with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+                response = client.request(method, f"{self.base_url}{path}", headers=self._headers(), json=body)
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeout(self.provider_id, f"{self.label} {action} timed out: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(self.provider_id, "connection",
+                                f"{self.label} server not reachable at {self.base_url} ({action}): {exc}",
+                                disposition="retry") from exc
+        if not response.is_success:
+            raise self._http_error(response, action)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ProviderError(self.provider_id, "invalid_response",
+                                f"Invalid {self.label} {action} response: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ProviderError(self.provider_id, "invalid_response", f"Invalid {self.label} {action} response")
+        return payload
+
+    def list_models(self, timeout: float = 5.0) -> list[str]:
+        """The model IDs the server reports (``GET /v1/models``, ``data[].id``); nothing is loaded or pulled."""
+        payload = self._send("GET", "/models", timeout, "models request")
+        data = payload.get("data")
+        if not isinstance(data, list):
+            raise ProviderError(self.provider_id, "invalid_response",
+                                f"Invalid {self.label} models response: no data list")
+        ids = [item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)
+               and item["id"].strip()]
+        return sorted(set(ids), key=str.casefold)
+
+    def request_body(self, request: ModelRequest) -> dict[str, Any]:
+        try:
+            options = self.model_options(request.options)
+        except ProviderError as exc:
+            exc.disposition = "fail"
+            raise
+        body: dict[str, Any] = {
+            "model": request.model,
+            # Sentinel's full system prompt and decision context; no tools, functions, or server-side state.
+            "messages": [{"role": "system", "content": request.system},
+                         {"role": "user", "content": request.user}],
+            "stream": False,
+        }
+        for key in ("temperature", "top_p", "max_tokens"):
+            if key in options:
+                body[key] = options[key]
+        if options.get("response_format") == "json_object":
+            body["response_format"] = {"type": "json_object"}
+        elif options.get("response_format") == "json_schema":
+            body["response_format"] = {"type": "json_schema", "json_schema": dict(self._OBJECT_SCHEMA)}
+        return body
+
+    @staticmethod
+    def _usage(payload: dict) -> dict[str, int | None]:
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        prompt = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+        completion = (usage.get("completion_tokens_details")
+                      if isinstance(usage.get("completion_tokens_details"), dict) else {})
+        return {"input_tokens": _token_count(usage.get("prompt_tokens")),
+                "output_tokens": _token_count(usage.get("completion_tokens")),
+                "total_tokens": _token_count(usage.get("total_tokens")),
+                "cached_input_tokens": _token_count(prompt.get("cached_tokens")),
+                "reasoning_tokens": _token_count(completion.get("reasoning_tokens"))}
+
+    @staticmethod
+    def _split_reasoning(message: dict) -> tuple[Any, str]:
+        """The decision text and the separate reasoning; reasoning is never part of the decision."""
+        parts = [message.get(key) for key in ("reasoning_content", "reasoning")]
+        thinking = [part for part in parts if isinstance(part, str) and part.strip()]
+        content = message.get("content")
+        if isinstance(content, str):
+            match = re.match(r"\s*<think>(.*?)</think>\s*", content, flags=re.DOTALL)
+            if match:
+                thinking.append(match.group(1).strip())
+                content = content[match.end():]
+        return content, "\n\n".join(dict.fromkeys(thinking))
+
+    def decide(self, request: ModelRequest) -> ModelResponse:
+        payload = self._send("POST", "/chat/completions", request.effective_timeout(), "chat request",
+                             self.request_body(request))
+        usage = self._usage(payload)
+        choices = payload.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        message = choice.get("message") if choice and isinstance(choice.get("message"), dict) else None
+        if message is None:
+            error = ProviderError(self.provider_id, "invalid_response", f"{self.label} response contained no message")
+            error.usage = usage
+            raise error
+        content, thinking = self._split_reasoning(message)
+        finish = choice.get("finish_reason")
+
+        def failure(kind: str, text: str) -> ProviderError:
+            error = ProviderError(self.provider_id, kind, text, code=str(finish) if finish else None)
+            error.usage, error.thinking = usage, thinking
+            return error
+
+        if message.get("tool_calls") or message.get("function_call") or finish in ("tool_calls", "function_call"):
+            raise failure("invalid_response", f"{self.label} returned a tool call; Sentinel declares no tools")
+        if isinstance(message.get("refusal"), str) and message["refusal"] and not content:
+            raise failure("refusal", f"{self.label} model refused: {message['refusal'][:500]}")
+        if finish == "content_filter":
+            raise failure("refusal", f"{self.label} response stopped by the server's content filter")
+        if finish == "length":
+            raise failure("incomplete", f"{self.label} response incomplete: output limit reached (finish_reason length)")
+        try:
+            decision = parse_decision(self.provider_id, _strip_code_fence(content) if isinstance(content, str) else None)
+        except ProviderError as exc:
+            exc.usage, exc.thinking = usage, thinking
+            raise
+        info = {key: payload[key] for key in ("model", "system_fingerprint") if key in payload}
+        if finish:
+            info["finish_reason"] = finish
+        return ModelResponse(provider=self.provider_id, model=request.model, decision=decision, thinking=thinking,
+                             info=info, **usage)
+
+
+_LOOPBACK_NAME = "localhost"
+_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
+
+
+def validate_local_endpoint(provider_id: str, endpoint: str | None) -> str | None:
+    """Normalize a loopback base URL of an OpenAI-compatible server (L15); None when not configured.
+
+    Accepted: ``http``/``https``; host ``localhost``, an IPv4 loopback address (127.0.0.0/8), or the
+    IPv6 loopback ``[::1]``; any port; a path that is empty (``/v1`` is added) or ends in exactly one
+    ``/v1``. Rejected: user information, query, fragment, other schemes, other hosts (LAN and public
+    endpoints need a separate decision), duplicate slashes, duplicate ``/v1``, endpoint paths such as
+    ``/v1/chat/completions``, dot segments, and encoded characters. The result is unique:
+    ``<scheme>://<host>:<port><path>`` with lowercase scheme and host and an explicit port.
+    """
+    if endpoint is None:
+        return None
+    value = endpoint.strip()
+
+    def reject(reason: str) -> ProviderError:
+        return ProviderError(provider_id, "configuration", f"Invalid local endpoint: {reason}", disposition="fail")
+
+    if not value:
+        raise reject("empty; leave the setting unset to use the default http://127.0.0.1:1234/v1")
+    if any(ch.isspace() or not ch.isprintable() for ch in value) or "\\" in value:
+        raise reject("whitespace, control characters, or backslashes are not allowed")
+    if "@" in value or "?" in value or "#" in value:
+        raise reject("user information, query parameters, and fragments are not allowed")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise reject(f"not a valid URL ({exc})") from exc
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not value.lower().startswith(f"{scheme}://"):
+        raise reject("only http:// and https:// are supported")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise reject("a host is required")
+    if host != _LOOPBACK_NAME:
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            raise reject(f"host {host} is not a loopback address; only localhost, 127.0.0.0/8, and [::1] "
+                         "are supported (LAN and remote endpoints are not enabled)") from None
+        if not address.is_loopback or (address.version == 6 and getattr(address, "ipv4_mapped", None)):
+            raise reject(f"host {host} is not a loopback address; only localhost, 127.0.0.0/8, and [::1] "
+                         "are supported (LAN and remote endpoints are not enabled)")
+        host = f"[{address.compressed}]" if address.version == 6 else address.compressed
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    if not 1 <= port <= 65535:
+        raise reject("port must be between 1 and 65535")
+    path = parts.path.rstrip("/") if parts.path.strip("/") else ""
+    if "//" in parts.path:
+        raise reject("duplicate slashes in the path")
+    segments = path.split("/")[1:] if path else []
+    if any(not _PATH_SEGMENT.fullmatch(segment) or segment in (".", "..") for segment in segments):
+        raise reject("the path may contain only plain segments (no dot segments or encoded characters)")
+    if not segments:
+        segments = ["v1"]
+    if segments[-1] != "v1":
+        raise reject("the base URL must end in /v1 (e.g. http://127.0.0.1:1234/v1), "
+                     "without /models or /chat/completions")
+    if segments.count("v1") > 1:
+        raise reject("duplicate /v1 in the path")
+    return f"{scheme}://{host}:{port}/{'/'.join(segments)}"
+
+
+def _require_loopback_resolution(provider_id: str, base_url: str) -> None:
+    """``localhost`` counts only while every address it resolves to is a loopback address."""
+    host = urlsplit(base_url).hostname
+    if host != _LOOPBACK_NAME:
+        return
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, None)}
+    except OSError as exc:
+        raise ProviderError(provider_id, "configuration", f"localhost could not be resolved: {exc}",
+                            disposition="fail") from exc
+    foreign = sorted(item for item in addresses
+                     if not ipaddress.ip_address(item.split("%", 1)[0]).is_loopback)
+    if not addresses or foreign:
+        raise ProviderError(provider_id, "configuration",
+                            "localhost resolves to non-loopback addresses on this system "
+                            f"({', '.join(foreign) or 'none'}); use http://127.0.0.1:<port>/v1 instead",
+                            disposition="fail")
+
+
 _PROVIDERS = {OllamaProvider.provider_id: OllamaProvider, OpenAIProvider.provider_id: OpenAIProvider,
-              AnthropicProvider.provider_id: AnthropicProvider}
+              AnthropicProvider.provider_id: AnthropicProvider,
+              OpenAICompatibleProvider.provider_id: OpenAICompatibleProvider}
 
 
 PROVIDER_IDS = tuple(_PROVIDERS)
@@ -1141,6 +1559,14 @@ def validate_auth(provider_id: str, auth: str | None) -> str | None:
 
     Historical runs and projects without a recorded method therefore keep API-key authentication.
     """
+    if provider_id == OpenAICompatibleProvider.provider_id:
+        # L15: recorded per run, never chosen by a project: no authentication or a local bearer token.
+        if auth in (None, "", "none"):
+            return None
+        if auth != OpenAICompatibleProvider.token_auth:
+            raise ProviderError(provider_id, "configuration", f"Unknown local authentication mode: {auth}",
+                                disposition="fail")
+        return auth
     if provider_id != "openai":
         if auth not in (None, ""):
             raise ProviderError(provider_id, "configuration", f"Provider {provider_id} has no authentication choice")
@@ -1153,7 +1579,7 @@ def validate_auth(provider_id: str, auth: str | None) -> str | None:
 
 
 def get_provider(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None = None, auth: str | None = None,
-                 account: str | None = None) -> OllamaProvider | OpenAIProvider | AnthropicProvider:
+                 account: str | None = None) -> OllamaProvider | OpenAIProvider | AnthropicProvider | OpenAICompatibleProvider:
     """Return the provider for an ID; an unknown ID is an explicit error, never a fallback.
 
     ``endpoint`` overrides the provider's default base URL (Ollama: ``REAPER_OLLAMA_URL``);
@@ -1164,5 +1590,7 @@ def get_provider(provider_id: str = DEFAULT_PROVIDER, endpoint: str | None = Non
         raise ProviderError(provider_id, "configuration", f"Unknown model provider: {provider_id}")
     if factory is OpenAIProvider:
         return factory(validate_endpoint(provider_id, endpoint), auth, account)
+    if factory is OpenAICompatibleProvider:
+        return factory(validate_endpoint(provider_id, endpoint), validate_auth(provider_id, auth))
     validate_auth(provider_id, auth)
     return factory(validate_endpoint(provider_id, endpoint))

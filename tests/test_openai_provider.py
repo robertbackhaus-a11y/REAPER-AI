@@ -206,7 +206,7 @@ class OpenAIProviderTests(unittest.TestCase):
 
         def handler(request):
             listed.append(str(request.url))
-            return httpx.Response(200, json={"object": "list", "data": [
+            return httpx.Response(200, headers={"openai-organization": "org-test"}, json={"object": "list", "data": [
                 {"id": "gpt-a", "object": "model", "created": 1, "owned_by": "openai"},
                 {"id": "gpt-b", "object": "model", "created": 2, "owned_by": "openai"}]})
 
@@ -231,7 +231,7 @@ class OpenAIProviderTests(unittest.TestCase):
             return Process()
 
         with patch.object(api, "_is_windows", return_value=True), \
-                patch.object(api, "_installed_models", return_value=["gpt-a", "gpt-b"]), \
+                patch.object(api, "_installed_models", side_effect=lambda *a, account=None, **k: (account.update(organization="org-test") if account is not None else None) or ["gpt-a", "gpt-b"]), \
                 patch.object(api, "_refresh_index"), \
                 patch.object(api.subprocess, "Popen", side_effect=fake_popen), patch.object(api.threading, "Thread"):
             run = api.start_run(api.StartRequest(project_id=project["project_id"], task="Inspect"))

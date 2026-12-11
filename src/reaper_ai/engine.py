@@ -22,7 +22,8 @@ from reaper_ai.agent import AgentState, dispatch_tool, new_agent_state
 from reaper_ai.mcp_client import discover_mcp_tools
 from reaper_ai.persistence import StorageError, Store
 from reaper_ai.providers import (DEFAULT_PROVIDER, USAGE_KEYS, ModelRequest, ProviderError, ProviderTimeout,
-                                 get_provider, normalize_usage, redact, take_credentials)
+                                 credential, get_provider, normalize_usage, provider_class, redact,
+                                 take_credentials)
 
 # The run's provider configuration, set by the API from the run record (start and recovery).
 # Without it (direct CLI use) the engine keeps the previous default: Ollama.
@@ -245,6 +246,9 @@ def ask_json(system: str, user: str) -> dict[str, Any]:
         metrics["model_calls"] += 1
         remaining = metrics["deadline"] - time.monotonic()
     provider = get_provider(PROVIDER, PROVIDER_ENDPOINT, PROVIDER_AUTH, PROVIDER_ACCOUNT)
+    if getattr(provider, "token_mode", None):
+        # L15: the API passed only the token bound to this run's endpoint.
+        provider.pinned_key = credential(provider.credential_env)
     request = ModelRequest(provider=PROVIDER, model=MODEL, system=system, user=user, options=_model_options(),
                            timeout_seconds=_MODEL_CALL_TIMEOUT_SECONDS, remaining_seconds=remaining)
     call = {"call_id": uuid.uuid4().hex, "provider": PROVIDER, "model": MODEL, **_call_accounting()}
@@ -289,6 +293,14 @@ def _call_accounting() -> dict[str, str]:
     """Authentication and billing of the run's provider calls (L08); recorded, never switched."""
     if PROVIDER == DEFAULT_PROVIDER:
         return {"auth": "none", "billing": "local"}
+    try:
+        cls = provider_class(PROVIDER)
+    except ProviderError:
+        cls = None
+    if cls is not None and cls.location == "local":
+        # L15: a local OpenAI-compatible server has no external API fees; an optional local key is not billing.
+        return {"auth": PROVIDER_AUTH or "none",
+                "billing": "local"}
     if PROVIDER == "openai" and PROVIDER_AUTH == "chatgpt":
         return {"auth": "chatgpt", "billing": "chatgpt_plan"}
     # OpenAI and Anthropic API keys; Anthropic subscription API credits are API billing too (L10).
