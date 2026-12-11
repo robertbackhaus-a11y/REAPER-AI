@@ -1,8 +1,8 @@
 # REAPER-AI — Development Roadmap
 
-**Baseline:** v1.2.3 — Usage, Cost & Budget Management · 11 December 2026 · previous releases v1.2.2 (`80e2d70`, 10 December 2026), v1.2.1 (`098fd96`, 10 December 2026), v1.2.0 (`13e809f`, 10 December 2026) and v1.1.0 (`a7c5543`, 2 December 2026) · Roadmap v1.2.0–v1.4.0 and its binding decisions adopted on 10 December 2026
+**Baseline:** v1.2.4 — Multi-Provider Integration · 11 December 2026 · previous releases v1.2.3 (`67a518d`, 11 December 2026), v1.2.2 (`80e2d70`, 10 December 2026), v1.2.1 (`098fd96`, 10 December 2026), v1.2.0 (`13e809f`, 10 December 2026) and v1.1.0 (`a7c5543`, 2 December 2026) · Roadmap v1.2.0–v1.4.0 and its binding decisions adopted on 10 December 2026
 
-REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollama, SQLite, the existing tool dispatcher, and a vanilla HTML/CSS/JavaScript web interface. This roadmap distinguishes released, evidence-backed capability from planned work. Release targets are planning states, not delivery commitments. From v1.2.0 on, the roadmap adds further model providers beside Ollama. v1.2.0 releases the provider-neutral foundation with Ollama as the only provider; v1.2.1 adds OpenAI and Anthropic as optional cloud providers with GUI configuration, while Ollama stays the default; v1.2.2 adds the official Sign in with ChatGPT and documents the use of Claude subscription API credits; v1.2.3 adds unified usage accounting, provider error classification, and cost and budget management.
+REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollama, SQLite, the existing tool dispatcher, and a vanilla HTML/CSS/JavaScript web interface. This roadmap distinguishes released, evidence-backed capability from planned work. Release targets are planning states, not delivery commitments. From v1.2.0 on, the roadmap adds further model providers beside Ollama. v1.2.0 releases the provider-neutral foundation with Ollama as the only provider; v1.2.1 adds OpenAI and Anthropic as optional cloud providers with GUI configuration, while Ollama stays the default; v1.2.2 adds the official Sign in with ChatGPT and documents the use of Claude subscription API credits; v1.2.3 adds unified usage accounting, provider error classification, and cost and budget management; v1.2.4 adds OpenAI-compatible local endpoints and hardens credential handling, model parameters, identity binding for recovery, and billing-refusal handling, with a partial L13 acceptance.
 
 ## 1. Release overview
 
@@ -18,8 +18,9 @@ REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollam
 | v1.2.0 | Multi-Provider Foundation | Released (section 7): L01, L02, and the foundations of L06, L07, and L12 |
 | v1.2.1 | Cloud Provider Integration & GUI | Released (section 7): L03, L04, L05; practical cloud acceptance (L13) open |
 | v1.2.2 | Subscription Integration | Released (section 7): L09 (practically accepted), L10 (evaluation completed, no new authentication) |
-| v1.2.3 | Usage, Cost & Budget Management | Released (current release, section 7): L08, L11, L14 (implemented and accepted; cloud billing reconciliation and Linux/macOS acceptance open) |
-| v1.2.x | Multi-Provider Integration (remaining packages) | In progress (section 7): remaining parts of L06, L07, and L12 completed in v1.2.4 Phase A and B0 (not released); L13 Phase B done (not released): closed by Robert's decision with documented gaps (paid API runs blocked by missing API credit, ChatGPT F2 not passed); L15 implemented in Phase C (not released; simulated servers only, practical LM Studio acceptance open) |
+| v1.2.3 | Usage, Cost & Budget Management | Released (section 7): L08, L11, L14 (implemented and accepted; cloud billing reconciliation and Linux/macOS acceptance open) |
+| v1.2.4 | Multi-Provider Integration | Released (current release, section 7): remaining parts of L06, L07, and L12 (accepted; L12 with documented limitations), L15 (implemented and practically accepted with Ollama's OpenAI-compatible API), L13 partially accepted |
+| v1.2.x | Multi-Provider Integration (open acceptance) | Open (section 7): functional acceptance of the OpenAI and Anthropic API providers (no API credit), ChatGPT F2, cloud billing reconciliation, macOS practical acceptance |
 | v1.3.0 | Context & Memory Quality | Planned (section 8) |
 | v1.4.0 | Autonomous Reliability | Planned (section 9) |
 
@@ -296,7 +297,7 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 
 **Released in v1.1.0 (`a17d4ff`).** The decision prompt no longer assumes PowerShell: `engine._shell_environment()` describes the shell that the dispatcher actually invokes, Windows PowerShell (`powershell -Command`) on Windows and POSIX `/bin/sh -c` elsewhere, together with the matching syntax hint. This closes the post-release item from section 5. Evidence for this roadmap update: source inspection of `engine.py` and `system_tools.py` only; no dedicated practical run of this change is recorded.
 
-## 7. v1.2.0 — Multi-Provider Foundation (released), v1.2.1 — Cloud Provider Integration & GUI (released), v1.2.2 — Subscription Integration (released), v1.2.3 — Usage, Cost & Budget Management (released), and v1.2.x — Multi-Provider Integration (in progress)
+## 7. v1.2.0 — Multi-Provider Foundation (released), v1.2.1 — Cloud Provider Integration & GUI (released), v1.2.2 — Subscription Integration (released), v1.2.3 — Usage, Cost & Budget Management (released), v1.2.4 — Multi-Provider Integration (released), and v1.2.x — open acceptance
 
 **Goal:** Run Sentinel with local and cloud model providers through one provider-neutral model communication path, without changing the agent architecture.
 
@@ -408,6 +409,37 @@ v1.1.0 releases the work implemented after v1.0.0. The autonomous coding accepta
 - Practical Linux and macOS acceptance is not done; the POSIX parent watch is covered only by code review.
 
 **Open after v1.2.3 (v1.2.x):** L13, L15, and the remaining parts of L06, L07, and L12.
+
+### Release scope of v1.2.4 (11 December 2026)
+
+**Release decision.** After the technical acceptance of v1.2.4 Phase A, B0, B, and C on 11 December 2026 (release recommendation GO), Robert explicitly decided to release v1.2.4 as **Multi-Provider Integration** although the L13 provider acceptance is only partial. It contains the remaining parts of L06, L07, and L12, the two corrections from Phase B (L11/L14), and L15. This release does **not** claim a complete acceptance of the Multi-Provider Integration: the functional acceptance of the regular OpenAI and Anthropic API providers stays open. No new dependency is added; L15 adds no SQLite schema change.
+
+**Released in v1.2.4:**
+
+- L06: safe cleanup of orphaned OAuth credential generations; the identity check and the engine start use the same credential read.
+- L07: model-dependent Anthropic parameter validation; unsupported model parameters are not saved, and incompatible stored settings are refused explicitly at run start and recovery.
+- L12: OpenAI organization binding and Anthropic organization and workspace binding of API-key runs; recovery refuses an unconfirmed identity change; historical API-key runs without a confirmed identity are protected from resumption; the missing OpenAI project binding is documented.
+- L11/L14: clearly identified Anthropic credit-balance refusals are classified as `quota` and not retried; reservations of clearly classified billing refusals are released; all other unknown costs keep their conservative reservation.
+- L15: the generic provider `openai_compatible` for loopback endpoints with `GET /v1/models` and `POST /v1/chat/completions`, optional endpoint-bound local authentication with credential isolation, model parameters, JSON decisions, usage accounting, local billing, persistence and recovery, and GUI integration.
+- Regression tests, the L13 and L15 acceptance results, and updated ROADMAP.md, MODELCHOICE.md, README.md, and ARCHITECTURE.md.
+
+**Acceptance status:** L06, L07, and L12 accepted (L12 with documented limitations: no OpenAI project binding, historical API-key runs without confirmed identity not resumable). L13 **partially accepted**: ChatGPT F3 recovery passed, ChatGPT F2 did not pass, the OpenAI and Anthropic API runs F1–F3 were not executable without API credit. L15 implemented and practically accepted with Ollama's OpenAI-compatible API as reference server; LM Studio, llama.cpp server, vLLM, LocalAI, and Jan are practically untested.
+
+**Release verification:** 86 of 86 unit tests pass with isolated data; native Ollama regression, the practical L15 acceptance with Qwen 3.8 Q5 including checkpoint recovery with unchanged provider configuration and independent functional verification, local credential isolation, and the Windows and WSL2 acceptance passed (details in the Phase A, B0, B, and C subsections below). No paid cloud request was sent for this release.
+
+**Known limitations of v1.2.4:**
+
+- Functional acceptance of the regular OpenAI and Anthropic API providers remains pending because API credit was unavailable.
+- ChatGPT F2 did not pass; ChatGPT F3 passed.
+- OpenAI organization identity is verified, but project identity cannot be reliably bound through the available interface.
+- Historical API-key runs without confirmed identity cannot be resumed.
+- The OpenAI-compatible local provider supports loopback endpoints only; other inference servers have not been practically tested.
+- Local model aliases do not guarantee model identity, and a local proxy may independently use external paid services.
+- Releasing reservations for explicit billing refusals relies on the documented meaning of the refusal codes; provider documentation does not explicitly guarantee that every such request is free of charges. Unknown or ambiguous costs retain conservative reservations.
+- Actual cloud billing reconciliation remains pending.
+- macOS remains practically untested.
+
+**Open after v1.2.4 (v1.2.x):** the remaining L13 acceptance (OpenAI and Anthropic API runs, ChatGPT F2, cloud billing reconciliation), practical runs of L15 with further servers, and practical macOS acceptance. v1.3.0 and v1.4.0 remain the next planned development steps.
 
 ### L09 Sign in with ChatGPT (released in v1.2.2; practically accepted)
 
@@ -523,16 +555,16 @@ Coding run `bfae874e0de9`: task "fix `median()` for even-length lists and run th
 | L03 | OpenAI Responses API | Provider behind L01. **Released in v1.2.1** (see below); verified with simulated API responses only, practical cloud acceptance open. |
 | L04 | Anthropic Messages API | Provider behind L01. **Released in v1.2.1** (see below); verified with simulated API responses only, practical cloud acceptance open. |
 | L05 | Provider and model selection in the GUI | Per project, extending the existing project model settings. Selection is deliberate and manual; automatic multi-model routing remains deferred (section 11). **Released in v1.2.1** (see below), including global provider settings and API keys in the Windows Credential Manager; practical cloud acceptance open (L13). |
-| L06 | Secure local credential management | Environment variables first; prevents credential inheritance by supervisor, engine, shell processes, and stdio MCP servers. See binding decisions. **Foundation released in v1.2.0** (see below); provider-side use opens with L03/L04, OAuth and OS credential storage with L09/L10. **v1.2.4 Phase A (not released):** all requirements checked; stale OAuth token parts after interrupted writes fixed; Linux/macOS use environment variables only (documented). |
-| L07 | Provider-specific model parameters | Extends the existing per-project decision options to per-provider parameters; the agent logic stays provider-neutral. **Foundation released in v1.2.0** (see below); OpenAI and Anthropic parameters open with L03/L04. **v1.2.4 Phase A (not released):** all requirements checked; GUI no longer saves Anthropic settings the Models API reports unsupported for the selected model. **B0:** GUI acceptance passed with simulated Models API; run start and recovery now also refuse stored unsupported settings. |
+| L06 | Secure local credential management | Environment variables first; prevents credential inheritance by supervisor, engine, shell processes, and stdio MCP servers. See binding decisions. **Foundation released in v1.2.0** (see below); provider-side use opens with L03/L04, OAuth and OS credential storage with L09/L10. **Released in v1.2.4 (accepted)**, Phase A: all requirements checked; stale OAuth token parts after interrupted writes fixed; Linux/macOS use environment variables only (documented). |
+| L07 | Provider-specific model parameters | Extends the existing per-project decision options to per-provider parameters; the agent logic stays provider-neutral. **Foundation released in v1.2.0** (see below); OpenAI and Anthropic parameters open with L03/L04. **Released in v1.2.4 (accepted)**, Phase A: all requirements checked; GUI no longer saves Anthropic settings the Models API reports unsupported for the selected model. **B0:** GUI acceptance passed with simulated Models API; run start and recovery now also refuse stored unsupported settings. |
 | L08 | Unified token and usage statistics | One usage format for all providers. **Released in v1.2.3 (implemented and accepted)** (see the L08/L11 subsection below): per-call records in SQLite, run-wide totals across recovery and API restarts, aggregation per run, task, project, provider, model, authentication, and billing; unknown usage stays unknown. Cloud providers verified with simulated responses only (L13). |
 | L09 | Official Sign in with ChatGPT | Only through an officially supported interface permitted for REAPER-AI. **Released in v1.2.2 (practically accepted)**: officially documented for open-source and local apps (dynamic client registration); second authentication method of the OpenAI provider, tokens in the Windows Credential Manager, streamed Responses API funded by the ChatGPT plan. Practical sign-in, coding run, and sign-out passed; broader provider acceptance stays with L13. See the L09 subsection above. |
 | L10 | Evaluation of a permissible Claude subscription integration | Implementation only on an officially supported interface permitted for REAPER-AI. **Completed (evaluation, 10 December 2026; released in v1.2.2)**: a Claude.ai or Claude Code sign-in is not permitted for third-party apps; the permitted path is the monthly API credits of Claude Max, Ultra, and Team, used through a Console API key with the existing L04 provider. No new authentication or billing type; only a static GUI hint. See the L10 subsection above. |
 | L11 | Provider-specific error handling | Authentication, quota and rate limits, context overflow, and network errors become explicit failures, like the existing Ollama failure handling. **Released in v1.2.3 (implemented and accepted)** (see the L08/L11 subsection below): one shared classification for all providers with the provider's own code, bounded retries only for temporary failures, no automatic provider, model, account, authentication, or billing switch. |
-| L12 | Provider persistence and checkpoint recovery | Runs record their actual provider and model configuration; recovery uses it or fails explicitly (for example when a credential is missing). **Released for Ollama in v1.2.0** (see below); recovery of cloud-provider runs opens with L03/L04. **v1.2.4 Phase A (not released):** all requirements checked; API-key runs are bound to the key's organization for recovery. **B0:** Anthropic also bound to the workspace; OpenAI project not bindable (documented); API-key runs without confirmed identity are not resumed; identity check and engine use the same key read. |
-| L13 | Functional provider acceptance | Practical runs for Ollama, OpenAI, and Anthropic on documented fixtures with independent functional checks, following the C01–C05 discipline. MODELCHOICE.md is updated with observed results only. Acceptance package of the Multi-Provider Integration within v1.2.x (adopted as the release condition of v1.2.0 before the foundation release; see release scope). **Prepared in v1.2.4 Phase A** (acceptance matrix, fixtures, reference models, cost plan; see the v1.2.4 Phase A subsection); **Preflight completed in v1.2.4 Phase B0** (fixtures rebuilt, isolated acceptance instance on port 8790, final plan and cost plan; see the B0 subsection); **Phase B executed on 11 December 2026** (see the Phase B subsection): preflight passed for all three cloud routes, ChatGPT F3 with real recovery passed, ChatGPT F2 not passed (model ended early), OpenAI and Anthropic API runs F1–F3 not executable (no API credit); closed by Robert's decision, the API runs stay practically unverified. |
+| L12 | Provider persistence and checkpoint recovery | Runs record their actual provider and model configuration; recovery uses it or fails explicitly (for example when a credential is missing). **Released for Ollama in v1.2.0** (see below); recovery of cloud-provider runs opens with L03/L04. **Released in v1.2.4 (accepted with documented limitations)**, Phase A: all requirements checked; API-key runs are bound to the key's organization for recovery. **B0:** Anthropic also bound to the workspace; OpenAI project not bindable (documented); API-key runs without confirmed identity are not resumed; identity check and engine use the same key read. |
+| L13 | Functional provider acceptance | Practical runs for Ollama, OpenAI, and Anthropic on documented fixtures with independent functional checks, following the C01–C05 discipline. MODELCHOICE.md is updated with observed results only. Acceptance package of the Multi-Provider Integration within v1.2.x (adopted as the release condition of v1.2.0 before the foundation release; see release scope). **Prepared in v1.2.4 Phase A** (acceptance matrix, fixtures, reference models, cost plan; see the v1.2.4 Phase A subsection); **Preflight completed in v1.2.4 Phase B0** (fixtures rebuilt, isolated acceptance instance on port 8790, final plan and cost plan; see the B0 subsection); **Phase B executed on 11 December 2026** (see the Phase B subsection): preflight passed for all three cloud routes, ChatGPT F3 with real recovery passed, ChatGPT F2 not passed (model ended early), OpenAI and Anthropic API runs F1–F3 not executable (no API credit); closed by Robert's decision, the API runs stay practically unverified. **Partially accepted; released in v1.2.4 by Robert's explicit decision with the API provider acceptance open.** |
 | L14 | Cost overview and configurable cost budget | Local price configuration and optional estimated budget; see binding decisions. **Released in v1.2.3 (implemented and accepted)** (see the L14 subsection below): local official list prices with source and date, cost per provider call with a stored price snapshot, aggregation per run, task, and project, optional run and project budgets with atomic reservation, controlled budget stop and resume. Cloud providers verified with simulated responses only (L13). |
-| L15 | OpenAI-compatible local endpoints | Optional; not release-blocking. After L01–L13. **v1.2.4 Phase C (not released):** generic provider `openai_compatible` for local servers (LM Studio primary; llama.cpp, vLLM, LocalAI, Jan), loopback endpoints only, `GET /v1/models`, non-streamed `POST /v1/chat/completions`, explicit optional response format, local billing; verified with simulated servers only (see the Phase C subsection). |
+| L15 | OpenAI-compatible local endpoints | Optional; not release-blocking. After L01–L13. **Released in v1.2.4 (implemented and practically accepted with Ollama's OpenAI-compatible API as reference server):** generic provider `openai_compatible` for local servers (LM Studio primary; llama.cpp, vLLM, LocalAI, Jan), loopback endpoints only, `GET /v1/models`, non-streamed `POST /v1/chat/completions`, explicit optional response format, local billing; other servers practically untested (see the Phase C subsection). |
 
 ### L01/L02 — provider contract and Ollama migration (released in v1.2.0)
 
@@ -676,7 +708,7 @@ Status: implemented on 10 December 2026 on top of L08/L11 (base `414fe06`), acce
 
 **Remaining limitations.** Costs are REAPER-AI's calculation from reported tokens and list prices, not invoices: discounts, taxes, credits, minimums, organization-level uplifts, tool fees, and price changes on the provider side are not included; the official price list must be updated by a release or locally. The pre-call estimate is an upper bound that can block calls a provider would have billed lower; OpenAI API runs need `max_output_tokens` under a budget. Interrupted or failed calls without usage keep their reservation, so a budget can be exhausted by uncertain amounts until it is adjusted. A request that already reached the provider can still be billed although the local process was stopped (cancel, timeout, API kill): REAPER-AI records such a call as `interrupted` with unknown cost and keeps its reservation, but cannot know the provider's charge. Disabling and re-enabling the project budget deliberately starts a new scope; changing an active limit keeps the scope and its reservations. Cloud usage and price semantics are verified with simulated responses only (L13); the ChatGPT stream's usage fields remain undocumented for that route.
 
-### v1.2.4 Phase A — remaining L06, L07, and L12 requirements and L13 preparation (11 December 2026; not released)
+### v1.2.4 Phase A — remaining L06, L07, and L12 requirements and L13 preparation (11 December 2026; released in v1.2.4)
 
 Status: Phase A completed on 11 December 2026 on top of v1.2.3 (`67a518d`; local HEAD equal to `origin/main`, package version 1.2.3). Each requirement was checked against the code; only demonstrated gaps were fixed. No paid cloud request, no ChatGPT plan request, no commit, no version change. The practical provider acceptance (L13) follows in Phase B after separate approval.
 
@@ -765,7 +797,7 @@ Credential configuration (presence only, no values read): no `REAPER-AI` entry i
 
 Platforms: Windows 11 Pro (build 26300) available for all four providers. WSL2 with Debian 13 (WSL version 2) is installed and running: a Linux leg is possible as a **WSL2/Linux acceptance** (Ollama; API keys only through environment variables; no ChatGPT), not as universal Linux compatibility. No macOS environment is available; macOS is not practically accepted.
 
-### v1.2.4 Phase B0 — final acceptance preflight (11 December 2026; not released)
+### v1.2.4 Phase B0 — final acceptance preflight (11 December 2026; released in v1.2.4)
 
 Status: completed on 11 December 2026 on top of Phase A (uncommitted, base `67a518d`). Only free checks: no paid cloud request, no ChatGPT plan request, no commit, no version change. Phase B (paid L13 runs) needs separate approval.
 
@@ -826,7 +858,7 @@ The difference between the run budgets and the project budget (OpenAI USD 0.75, 
 
 **Remaining limitations after B0.** OpenAI projects are not bound (no documented response identity). Organization-scoped Anthropic Developer API keys are not supported. API-key runs without a confirmed identity cannot be resumed. Linux and macOS: environment variables only. Capability checks depend on what the Anthropic Models API reports; unreported capabilities stay allowed and are checked by the API.
 
-### v1.2.4 Phase B — L13 functional provider acceptance (11 December 2026; not released)
+### v1.2.4 Phase B — L13 functional provider acceptance (11 December 2026; released in v1.2.4, partially accepted)
 
 Status: executed on 11 December 2026 in the isolated acceptance instance (`C:\tools\reaper-l13-acceptance`, port 8790, own data directory, credential namespace `REAPER-AI-L13`, code = dev checkout `67a518d` plus the uncommitted v1.2.4 Phase A/B0 changes, unchanged since B0). Approved: OpenAI project budget USD 2.50, Anthropic USD 4.00, ChatGPT plan use for F2 and F3. Robert entered the keys and signed in with ChatGPT in the instance himself. No REAPER-AI code was changed in Phase B; no commit, no version change. **Result: closed by Robert's decision with documented gaps** — the paid OpenAI and Anthropic API runs could not be executed because neither API organization had credit; Robert decided on 11 December 2026 not to continue them and to treat the API route as accepted by implication. They are therefore **not practically verified**.
 
@@ -864,7 +896,7 @@ The run records confirm that the identity check and the run used the same config
 
 **Assessment.** L06, L07, L12: implemented and accepted (Phase A/B0); the practical preflight confirmed the L12 identity binding with real providers. L13: preflight passed for all routes, ChatGPT recovery passed, ChatGPT F2 failed on model behaviour, OpenAI and Anthropic functional runs not executed. **GO for L15 by Robert's decision**; on evidence alone the API functional acceptance remains open (repeat when API credit exists: OpenAI and Anthropic F1–F3, ChatGPT F2 repeat with approval).
 
-### v1.2.4 Phase C — L15 OpenAI-compatible local endpoints (11 December 2026; not released)
+### v1.2.4 Phase C — L15 OpenAI-compatible local endpoints (11 December 2026; released in v1.2.4)
 
 Status: implemented on the uncommitted v1.2.4 Phase A/B0/B state after Robert's GO; no commit, no version change, no cloud call. Practically accepted with Ollama's OpenAI-compatible API as reference server (see "Practical acceptance" below); LM Studio is not installed on the development machine, and LM Studio, llama.cpp server, vLLM, LocalAI, and Jan are **practically untested**.
 
@@ -912,7 +944,7 @@ Status: implemented on the uncommitted v1.2.4 Phase A/B0/B state after Robert's 
 
 Result: **accepted with Ollama's OpenAI-compatible API as reference server.** LM Studio, llama.cpp server, vLLM, LocalAI, and Jan are **practically untested**; there are no server-specific integrations for them.
 
-**Open.** Practical runs with LM Studio, llama.cpp server, vLLM, LocalAI, or Jan; a real server with authentication enabled (token binding verified with a simulated server only); LAN and remote endpoints (separate decision). Status of earlier items unchanged: L13 partially accepted; OpenAI API and Anthropic API not functionally accepted; ChatGPT F2 not passed, F3 passed; macOS practically untested. LAN and remote endpoints (needs a separate decision). Commit, version 1.2.4, and release need Robert's approval.
+**Open.** Practical runs with LM Studio, llama.cpp server, vLLM, LocalAI, or Jan; a real server with authentication enabled (token binding verified with a simulated server only); LAN and remote endpoints (separate decision). Status of earlier items unchanged: L13 partially accepted; OpenAI API and Anthropic API not functionally accepted; ChatGPT F2 not passed, F3 passed; macOS practically untested. LAN and remote endpoints (needs a separate decision). Released in v1.2.4 on 11 December 2026 after Robert's explicit approval (see the release scope of v1.2.4).
 
 ## 8. v1.3.0 — Context & Memory Quality (planned)
 
