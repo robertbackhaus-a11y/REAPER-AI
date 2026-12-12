@@ -23,8 +23,8 @@ from pydantic import BaseModel, Field
 
 from reaper_ai import __version__, chatgpt_auth, credential_store, mcp_client, pricing, tools
 from reaper_ai.persistence import StorageError, Store, run_result_usage
-from reaper_ai.providers import (DEFAULT_PROVIDER, PROVIDER_IDS, OpenAICompatibleProvider, OpenAIProvider, ProviderError,
-                                 credential, credential_environment, credential_status, enable_credential_store, get_provider,
+from reaper_ai.providers import (DEFAULT_PROVIDER, PROVIDER_IDS, OllamaProvider, OpenAICompatibleProvider, OpenAIProvider,
+                                 ProviderError, credential, credential_environment, credential_status, enable_credential_store, get_provider,
                                  provider_class, take_credentials, validate_auth, validate_endpoint)
 from reaper_ai.repository_index import RepositoryIndexError, refresh_project_index
 
@@ -934,6 +934,10 @@ class ProjectRequest(BaseModel):
     workspace: str = Field(min_length=1)
 
 
+# Ollama decision parameter ranges: one rule set with the qualification suite (OllamaProvider.option_limits).
+_OLLAMA_LIMITS = OllamaProvider.option_limits
+
+
 class ProjectCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     # "coding" requires a workspace; "chat" is a general conversation project without one.
@@ -942,10 +946,10 @@ class ProjectCreateRequest(BaseModel):
     description: str | None = Field(default=None, max_length=4_000)
     system_prompt: str = Field(default="", max_length=12_000)
     model: str = Field(default="qwen3.8-q5:latest", min_length=1, max_length=200)
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
-    top_p: float = Field(default=0.9, gt=0.0, le=1.0)
-    top_k: int = Field(default=40, ge=1, le=500)
-    num_ctx: int = Field(default=16_384, ge=1_024, le=131_072)
+    temperature: float = Field(default=0.0, **_OLLAMA_LIMITS["temperature"])
+    top_p: float = Field(default=0.9, **_OLLAMA_LIMITS["top_p"])
+    top_k: int = Field(default=40, **_OLLAMA_LIMITS["top_k"])
+    num_ctx: int = Field(default=16_384, **_OLLAMA_LIMITS["num_ctx"])
     mcp_servers: list[str] = Field(default_factory=list, max_length=200)
     # Model provider and optional endpoint (default: the provider's own, e.g. REAPER_OLLAMA_URL).
     provider: str = Field(default=DEFAULT_PROVIDER, min_length=1, max_length=64)
@@ -965,10 +969,10 @@ class ProjectUpdateRequest(BaseModel):
     description: str | None = Field(default=None, max_length=4_000)
     system_prompt: str | None = Field(default=None, max_length=12_000)
     model: str | None = Field(default=None, min_length=1, max_length=200)
-    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
-    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
-    top_k: int | None = Field(default=None, ge=1, le=500)
-    num_ctx: int | None = Field(default=None, ge=1_024, le=131_072)
+    temperature: float | None = Field(default=None, **_OLLAMA_LIMITS["temperature"])
+    top_p: float | None = Field(default=None, **_OLLAMA_LIMITS["top_p"])
+    top_k: int | None = Field(default=None, **_OLLAMA_LIMITS["top_k"])
+    num_ctx: int | None = Field(default=None, **_OLLAMA_LIMITS["num_ctx"])
     mcp_servers: list[str] | None = Field(default=None, max_length=200)
     provider: str | None = Field(default=None, min_length=1, max_length=64)
     # "" returns to the provider's default endpoint.

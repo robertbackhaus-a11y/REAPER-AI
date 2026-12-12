@@ -347,6 +347,10 @@ class OllamaProvider:
     thinking_source = "message.thinking"
     # Provider-dependent decision parameters and their defaults (project decision options).
     default_options: dict[str, Any] = {"temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16_384}
+    # Value ranges of these parameters (pydantic Field bounds); the API request models and the qualification
+    # suite's preflight both use them, so there is exactly one rule set.
+    option_limits: dict[str, dict[str, float]] = {"temperature": {"ge": 0.0, "le": 2.0}, "top_p": {"gt": 0.0, "le": 1.0},
+                                                  "top_k": {"ge": 1, "le": 500}, "num_ctx": {"ge": 1_024, "le": 131_072}}
 
     def __init__(self, base_url: str | None = None):
         configured = os.environ.get("REAPER_OLLAMA_URL", "") if base_url is None else base_url
@@ -364,6 +368,21 @@ class OllamaProvider:
                                 "Ollama takes no provider_options; use temperature, top_p, top_k, num_ctx "
                                 "(send provider_options {} when switching a project to Ollama)")
         return {}
+
+    @classmethod
+    def check_option_ranges(cls, options: dict[str, Any]) -> None:
+        """Reject a decision parameter outside ``option_limits`` (no correction), naming the parameter."""
+        words = {"ge": "at least", "gt": "greater than", "le": "at most"}
+        for key, value in options.items():
+            limits = cls.option_limits.get(key)
+            if not limits:
+                continue
+            inside = all({"ge": lambda v, b: v >= b, "gt": lambda v, b: v > b, "le": lambda v, b: v <= b}[op](value, bound)
+                         for op, bound in limits.items())
+            if not inside:
+                rule = " and ".join(f"{words[op]} {bound:g}" for op, bound in limits.items())
+                raise ProviderError(cls.provider_id, "configuration", f"Ollama parameter {key}={value!r} is out of range "
+                                                                      f"(must be {rule})")
 
     def model_options(self, configured: Any) -> dict[str, Any]:
         """Keep the known Ollama parameters, falling back to the legacy defaults."""

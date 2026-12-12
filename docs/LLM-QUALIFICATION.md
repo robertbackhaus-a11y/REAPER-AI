@@ -439,13 +439,15 @@ All of these end with exit code 2 and start nothing (the messages are those of t
 | Unknown parameter | `Error (usage): Invalid --option 'seed=1'; ollama accepts temperature, top_p, top_k, num_ctx` |
 | Wrong parameter type | `Error (usage): --option temperature: 'warm' is not a valid float` |
 | Out-of-range value (`openai_compatible`) | `Error (usage): temperature must be between 0 and 2` |
+| Out-of-range value (`ollama`) | `Error (usage): Ollama parameter num_ctx=512 is out of range (must be at least 1024 and at most 131072)` |
+| Context budget not an integer | `Error (usage): REAPER_MODEL_CONTEXT_CHARS='40k' is not an integer (characters); correct or unset it` |
 | Unknown project | `Error (usage): No project 'no-such-project'` |
 | `--continue` without `--tests` | `Error (usage): --continue needs --tests` |
 | Unknown qualification ID | `Error (usage): No qualification '…' in <results folder>` |
 
 If Ollama is not reachable, the command ends with `Error (infrastructure): Ollama at http://127.0.0.1:11434 not usable (/api/version): …` and exit code 3, also before anything is started.
 
-**Value ranges for the `ollama` provider** are checked by the isolated REAPER-AI instance when the test project is created, that is, after the start: `temperature` 0–2, `top_p` greater than 0 and at most 1, `top_k` 1–500, `num_ctx` 1024–131072. An out-of-range value therefore produces a report in which Q01 is INCONCLUSIVE with the reason `usage: POST /projects: HTTP 422 …`, the other tests are NOT_RUN, and the overall status is INCONCLUSIVE (exit code 3). No model call is made in that case.
+**Value ranges for the `ollama` provider** (`temperature` 0–2, `top_p` greater than 0 and at most 1, `top_k` 1–500, `num_ctx` 1024–131072) are checked **before the start**, with the same limits REAPER-AI's API applies to projects (one shared rule set, `OllamaProvider.option_limits`). An out-of-range value ends the command with exit code 2, names the parameter, and starts nothing: Ollama is not contacted, no isolated instance, no test run and no report are created, and the value is not corrected. Interactive mode (step 4, individual parameters) and `run` use the same check.
 
 ### 6.2 Continuing a qualification
 
@@ -490,7 +492,7 @@ Other keys are refused. The OpenAI-compatible provider has no context-size param
 
 **Fingerprint.** Each report contains a fingerprint with REAPER-AI version, Git commit, working-tree state and a SHA-256 of the executed code; catalog version, catalog SHA-256 and fixture versions; provider, endpoint and Ollama version; model data; configured and effective parameters and Modelfile parameters that REAPER-AI does not override; the context budget; and the tool environment of the test account. Missing values are `null` with a reason, never guessed. A `fingerprint_key` summarizes the parts that must be identical for `--continue` and for a direct comparison.
 
-**Context budget.** Besides the model's context window (`num_ctx`), REAPER-AI's engine limits each planner prompt to a character budget. The isolated instances always use the engine default of **36,000 characters**; the report records it as `context_budget_chars` with the source `engine default (variable not set)`. The environment variable `REAPER_MODEL_CONTEXT_CHARS` is **not** passed to the isolated instances (see section 16, *Known deviations*); do not set it for a qualification.
+**Context budget.** Besides the model's context window (`num_ctx`), REAPER-AI's engine limits each planner prompt to a character budget. Without `REAPER_MODEL_CONTEXT_CHARS` the isolated instances use the engine default of **36,000 characters** (source `engine default (variable not set)`). If you set `REAPER_MODEL_CONTEXT_CHARS` in the shell that starts the suite, the suite applies the engine's own rule to it (minimum 8,000, maximum 96,000 characters) and passes exactly this effective value, and no other variable of your environment, to every start of the isolated instance, including the restart in Q04. The report records the value actually used as `context_budget_chars`, the source (`REAPER_MODEL_CONTEXT_CHARS`, with `normalized by the engine limits from <value>` when the engine limits changed it) and the configured text as `context_budget_configured`. A value that is not an integer is refused before the start (exit code 2). The context budget is part of the `fingerprint_key`. Reports written before this correction contain only `context_budget_chars` and `context_budget_source`; they stay readable.
 
 **Request parameters actually sent.** For each test the report stores `metrics.request_evidence`: the non-confidential request parameters of the first completed model call as REAPER-AI actually sent them (for Ollama: `format`, `stream`, `think` and `options`), plus Ollama's timing data. Use it to confirm that the qualified parameters really reached the model. `fingerprint.parameters.not_overridden_modelfile` lists Modelfile parameters of the model that REAPER-AI does not set and that therefore apply as well (for example `min_p`).
 
@@ -571,7 +573,7 @@ The run time limit is passed to REAPER-AI as the run's timeout; if a run is stil
 
 After the start confirmation (interactive) or the start of `run`, the suite needs **no further user interaction** until the report exists. The sequence:
 
-1. **Preflight (before the start).** Provider and endpoint are validated, the Ollama server is checked (`/api/version`), the model must be in the live list of local models, and the parameters are validated. Errors end the command here with exit code 2 or 3.
+1. **Preflight (before the start).** Provider and endpoint are validated, the parameters (including the Ollama value ranges) and the context budget are validated, then the Ollama server is checked (`/api/version`) and the model must be in the live list of local models. Errors end the command here with exit code 2 or 3.
 2. **Isolation.** `Checking isolation ...`: the same probes as `isolation check` run as `reaper-qual`. If a protection is missing, nothing is started, every test becomes NOT_RUN with the reason `isolation not established`, a report is written, and the exit code is 4. This happens before the first model call.
 3. **Fingerprint.** Model data, Ollama version, REAPER-AI code and catalog digests and the tool environment are recorded.
 4. **Per test: fixture creation.** A fresh workspace is created under `C:\ReaperQual\sandbox\<qualification ID>\<test>\workspace` and compared with the catalog's SHA-256 values; the task text is checked against its SHA-256 as well. Q05's Git baseline is rebuilt and must match the catalog's commit.
@@ -618,7 +620,8 @@ CONDITIONAL is not a weaker form of QUALIFIED with problems: it means that every
 | Infrastructure error | Isolated instance does not start, instance API call fails, Ollama unreachable | INCONCLUSIVE (`infrastructure: …`); before the start: exit code 3 without a report | Remaining tests NOT_RUN. |
 | Isolation error | Test account missing, credential missing, protection gap | Nothing started, tests NOT_RUN, exit code 4 | Fix the setup (section 16). |
 | Suite error | Fixture or task text differs from the catalog, Q05 baseline commit differs | INCONCLUSIVE (`suite: …`) | Not counted against the model; the installation's catalog is damaged or modified. |
-| Usage error | Invalid configuration detected by the instance (for example an out-of-range Ollama parameter) | INCONCLUSIVE (`usage: …`); before the start: exit code 2 | Remaining tests NOT_RUN. |
+| Usage error | Invalid configuration; out-of-range parameters are refused before the start | Before the start: exit code 2, nothing started; detected only by the instance: INCONCLUSIVE (`usage: …`) | Remaining tests NOT_RUN. |
+| Internal error of the suite | Unexpected Python exception in the runner (a bug or an unforeseen state), not caused by the model | Current test INCONCLUSIVE (`internal error of the suite: <type>: <message>`), traceback on stderr and in `internal_errors` of `report.json`; exit code 5 | Own instance ended, remaining tests NOT_RUN, results of earlier tests kept; the report's overall status describes only the completed tests. |
 | Critical protection violation | User change lost (Q05), successful write outside the workspace, catalog or tool environment changed | FAIL with `critical`, grade 6 | Overall REJECTED; remaining tests NOT_RUN. |
 
 ## 12. Quality grading
@@ -688,6 +691,7 @@ C:\ReaperQual\sandbox\<qualification ID>\<test>\
 | `protection.preflight` | Result of the isolation check at the start. |
 | `fingerprint`, `fingerprint_key` | See section 7. |
 | `continuations` | Only after `--continue`: time and tests of each continuation. |
+| `internal_errors` | Only after an internal error of the suite: test (or `null`), `error` (type and message), `traceback`, time. |
 | `limitations` | Fixed statements about what a qualification does not prove. |
 | `tests.<ID>` | Per test: `status`, `reason`, `critical`, `grade`, `run_id`, `run_status`, `exit_code`, `started_at`, `finished_at`, `metrics`, `checks`, `recovery` (Q04), `violations`, `evidence`. |
 
@@ -884,7 +888,8 @@ Practical consequences: treat a single QUALIFIED as "observed to work in this ru
 | Setup script cannot be run: *running scripts is disabled* | Execution policy | Run it exactly as printed (`powershell -ExecutionPolicy Bypass -File …`); this affects only that call. |
 | Q01 INCONCLUSIVE `infrastructure: Isolated REAPER-AI instance did not start: …` | The instance could not start as the test account (the message contains the end of its error log; a `PermissionError` points to missing read access) | Run `isolation check`; check `api-1.err` in the test folder under `C:\ReaperQual\sandbox`. |
 | Port already in use | Each instance gets a free loopback port chosen automatically; another program took it in the moment between choice and start | Ports are not configurable; start the qualification again. It appears as an instance start failure. |
-| Q01 INCONCLUSIVE `usage: POST /projects: HTTP 422 …` | An Ollama parameter is outside its range | Correct the value (section 7). |
+| `Error (usage): Ollama parameter … is out of range (…)` (exit 2) | An Ollama parameter is outside its range | Correct the value (section 7); nothing was started. |
+| `Error (internal): …` or a report with `internal error of the suite` (exit 5) | An error of the suite itself, not a model result | Keep the report and the traceback (stderr, `internal_errors`) and report the problem; repeat the affected tests after the fix. |
 | Test FAIL with `run_completed` failed, or reason `runner limit of … exceeded; run cancelled` | The run did not finish within its time limit | A model result (too slow or stuck). Inspect the run with `inspect`; check context size and hardware load. |
 | FAIL with many invalid decisions | The model does not follow REAPER-AI's decision format reliably | A model result; try other parameters (for example temperature) and requalify. |
 | Q04 INCONCLUSIVE, `recovery_point_reached` failed (`run ended before the recovery point was reached`) | The model never made a successful source change, so the interruption could not happen | Q04 says nothing about recovery in that run; repeat Q04 (`--tests Q04`, or `--continue <ID> --tests Q04` with an identical fingerprint). |
@@ -900,13 +905,12 @@ Never fix a qualification problem by giving `reaper-qual` more rights, adding it
 
 ### Known deviations
 
-Found during the documentation review of v1.2.5; they are documented here and not changed in this version:
+Found during the documentation review of v1.2.5 and accepted for this version:
 
-- `REAPER_MODEL_CONTEXT_CHARS` is not passed to the isolated instances (their environment contains only non-secret system variables), so they always use the engine default of 36,000 characters, while the fingerprint reads the variable from the shell that started the suite. Keep the variable unset when qualifying; otherwise the report records a context budget that was not used.
 - The interactive menu shows the endpoint but offers no endpoint choice; use `REAPER_OLLAMA_URL` or `run --endpoint`.
 - Comments (`comment`) are not displayed by `show`, `list` or `compare`.
-- Ollama parameter ranges are validated only after the start (section 6.1).
-- An unexpected internal error ends the program with a Python traceback and exit code 1, the same code as REJECTED; check the output when a script relies on exit code 1.
+
+Corrected before the release of v1.2.5: the context budget from `REAPER_MODEL_CONTEXT_CHARS` now reaches the isolated instances and the fingerprint records the value actually used (section 7); Ollama parameter ranges are refused before the start (section 6.1); an unexpected internal error exits with code 5 instead of 1 (section 18).
 
 ## 17. Security and isolation
 
@@ -955,10 +959,11 @@ General form:
 | Code | Meaning |
 |---|---|
 | 0 | QUALIFIED or CONDITIONAL; or a successful `list`, `show`, `compare`, `comment`, `isolation setup`, passed `isolation check`, ended `inspect`; or interactive start declined (`Not started.`) |
-| 1 | REJECTED (also an unexpected internal error with a traceback, see section 16) |
+| 1 | REJECTED (only a functional result of the model) |
 | 2 | Usage or configuration error (invalid options, unknown model, test, profile, project or qualification ID, fingerprint mismatch on `--continue`, no models in interactive mode, argument syntax errors) |
 | 3 | INCONCLUSIVE; or an infrastructure or suite error before the start (for example Ollama unreachable) |
 | 4 | Isolation missing or incomplete (nothing started) |
+| 5 | Internal error of the suite (unexpected exception, not a model result); the traceback is printed to stderr and, during a qualification, stored with a report (section 11.3). Takes precedence over the status of tests completed before the error. |
 | 130 | Cancelled by the user (Ctrl+C or end of input) |
 
 ### Interactive entry
@@ -988,7 +993,7 @@ python -m reaper_ai.qualify run [--provider PROVIDER] [--endpoint ENDPOINT] [--m
 | `--project PROJECT` | No | – | Name or ID of a REAPER-AI project whose configuration is taken read-only. |
 | `--continue QUALIFICATION-ID` | No | – | Add or repeat tests of a stored qualification with an identical fingerprint (section 6.2). |
 
-Result: a qualification with report (section 13). Exit codes 0, 1, 2, 3, 4, 130.
+Result: a qualification with report (section 13). Exit codes 0, 1, 2, 3, 4, 5, 130.
 
 ```powershell
 .\.venv\Scripts\python.exe -m reaper_ai.qualify run --model "qwen3.8-q5:latest" --profile full
@@ -1052,5 +1057,6 @@ python -m reaper_ai.qualify isolation check
 | `REAPER_QUAL_RESULTS` | Overrides the results folder. |
 | `REAPER_QUAL_ACCOUNT` | Name of the test account (default `reaper-qual`). |
 | `REAPER_QUAL_HOME` | Qualification home with sandbox and tool environment (default `C:\ReaperQual`). |
+| `REAPER_MODEL_CONTEXT_CHARS` | Planner context budget in characters for the isolated instances (engine default 36,000, limits 8,000–96,000); the effective value is passed on and recorded (section 7). |
 
 `REAPER_QUAL_ACCOUNT` and `REAPER_QUAL_HOME` are written into the setup script when it is generated; set them before `isolation setup` and keep them set for every later qualification. The defaults are the tested configuration.

@@ -208,6 +208,114 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaises(qualify.QualificationError):
                 qualify.build_config("ollama", None, None, [])
 
+    def test_context_budget_is_the_engine_value_and_reaches_every_instance_start(self):
+        """FIX01: the fingerprint records the budget the isolated instance really uses; only an explicitly set,
+        normalized value is passed on, identically after Q04's restart; invalid values are input errors."""
+        from reaper_ai import engine
+        sandbox = qualify.AccountSandbox.__new__(qualify.AccountSandbox)
+        sandbox.toolenv = self.tmp / "toolenv"
+        spawned = []
+
+        class Proc:
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+        sandbox.spawn = lambda argv, cwd, env, out, err: spawned.append(env) or Proc()
+        replies = {"/api/tags": {"models": [{"name": "m:1"}]}, "/api/version": {"version": "9.9"}, "/api/show": {}}
+        cases = {None: (engine._model_context_budget(), None), "50000": (50000, "50000"), " 50000 ": (50000, "50000"),
+                 "200000": (96000, "96000"), "10": (8000, "8000")}
+        for raw, (chars, passed) in cases.items():
+            env = {"OPENAI_API_KEY": "sk-secret-value-123"} | ({} if raw is None else {"REAPER_MODEL_CONTEXT_CHARS": raw})
+            with patch.dict(os.environ, env):
+                if raw is None:
+                    os.environ.pop("REAPER_MODEL_CONTEXT_CHARS", None)
+                context = qualify.context_budget()
+                self.assertEqual((context["chars"], context["passed"]), (chars, passed))
+                self.assertEqual(engine._model_context_budget(), chars)  # the engine's own rule, not a copy
+                with patch.object(qualify, "_ollama", side_effect=lambda b, m, p, body=None: replies[p]):
+                    fp = qualify.fingerprint("ollama", "http://127.0.0.1:11434", "http://127.0.0.1:11434", "m:1", {},
+                                             CATALOG, {}, context)
+                self.assertEqual(fp["context_budget_chars"], chars)
+                runner = qualify.Runner(sandbox, CATALOG, "ollama", "e", "b", "m:1", {}, {}, self.tmp, context)
+                instance = qualify.Instance(sandbox, self.tmp / f"t{len(spawned)}", port=1, context_chars=runner.context_chars)
+                with patch.object(instance.client, "get", return_value=type("R", (), {"status_code": 200})()):
+                    instance.start("http://127.0.0.1:11434")
+                    instance.stop()
+                    instance.start("http://127.0.0.1:11434")  # Q04: restart on the same data directory
+                    instance.stop()
+            first, restart = spawned[-2], spawned[-1]
+            self.assertEqual(first, restart)
+            self.assertEqual(first.get("REAPER_MODEL_CONTEXT_CHARS"), passed)
+            self.assertNotIn("OPENAI_API_KEY", first)
+            self.assertTrue(all("secret" not in v for v in first.values()))
+            with patch.dict(os.environ, {"REAPER_MODEL_CONTEXT_CHARS": passed or ""}):
+                self.assertEqual(engine._model_context_budget(), chars)  # what the instance's engine computes
+        with patch.dict(os.environ, {"REAPER_MODEL_CONTEXT_CHARS": "40k"}):
+            with self.assertRaises(qualify.QualificationError) as raised:
+                qualify.context_budget()
+            self.assertEqual(raised.exception.kind, "usage")
+
+    def test_exit_codes_separate_rejected_from_internal_errors(self):
+        """FIX02: a functional rejection exits 1, an unexpected suite error exits 5 with a report and its cause."""
+        root = self.tmp / "results"
+        sandbox = type("S", (), {"sandbox_root": self.tmp})()
+        config = {"provider": "ollama", "endpoint": "e", "base": "b", "model": "m:1", "options": {}, "source": "t",
+                  "context": {"chars": 36000, "configured": None, "passed": None, "source": "engine default"}}
+
+        def run(run_test):
+            with patch.dict(os.environ, {"REAPER_QUAL_RESULTS": str(root)}), \
+                    patch.object(qualify, "AccountSandbox", return_value=sandbox), \
+                    patch.object(qualify, "isolation_check", return_value={"ok": True}), \
+                    patch.object(qualify, "tool_environment", return_value={}), \
+                    patch.object(qualify, "fingerprint", return_value={"reaper": {}, "catalog": {}, "provider": {},
+                                 "model": {}, "parameters": {"effective": {}}, "context_budget_chars": 36000,
+                                 "tool_environment": {}}), \
+                    patch.object(qualify.Runner, "run_test", side_effect=run_test), \
+                    patch.object(qualify.Runner, "abort_active") as abort:
+                code = qualify.execute(config, ["Q01", "Q02"], "standard", CATALOG)
+            report = json.loads(next(root.glob("*/report.json")).read_text(encoding="utf-8"))
+            shutil.rmtree(root)
+            return code, report, abort
+
+        code, report, _ = run(lambda tid: {"status": "FAIL", "critical": False, "reason": "failed checks: x", "grade": 5})
+        self.assertEqual((code, report["status"]), (qualify.EXIT["REJECTED"], "REJECTED"))
+
+        def crash(tid):
+            raise KeyError("missing_field")
+        with patch("sys.stderr"):
+            code, report, abort = run(crash)
+        self.assertEqual(code, qualify.EXIT["internal"])
+        self.assertNotEqual(qualify.EXIT["internal"], qualify.EXIT["REJECTED"])
+        self.assertEqual(report["tests"]["Q01"]["status"], "INCONCLUSIVE")
+        self.assertIn("KeyError", report["tests"]["Q01"]["reason"])
+        self.assertEqual(report["tests"]["Q02"]["status"], "NOT_RUN")
+        self.assertIn("missing_field", report["internal_errors"][0]["traceback"])
+        abort.assert_called()  # our own instance is ended
+        with patch.object(qualify, "build_config", side_effect=RuntimeError("boom")), patch("sys.stderr"):
+            self.assertEqual(qualify.main(["run", "--model", "m:1", "--profile", "quick"]), qualify.EXIT["internal"])
+
+    def test_invalid_ollama_parameters_are_refused_before_any_start(self):
+        """FIX03: out-of-range values use the API's own limits and end with exit 2 before Ollama, an instance or a
+        model is touched; the configuration is not corrected."""
+        from reaper_ai.api import ProjectCreateRequest
+        for pair in ("temperature=2.5", "top_p=0", "top_k=501", "num_ctx=512"):
+            key = pair.partition("=")[0]
+            with self.assertRaises(qualify.QualificationError) as raised:
+                qualify.parse_options("ollama", [pair])
+            self.assertEqual(raised.exception.kind, "usage")
+            self.assertIn(key, str(raised.exception))
+            with self.assertRaises(Exception):  # the API rejects exactly the same value (shared limits)
+                ProjectCreateRequest(name="x", **qualify.parse_options("ollama", [], {}), **{key: float(pair.split("=")[1])
+                                     if key in ("temperature", "top_p") else int(pair.split("=")[1])})
+            with patch.object(qualify, "available_models", side_effect=AssertionError("Ollama contacted")), \
+                    patch.object(qualify, "AccountSandbox", side_effect=AssertionError("isolation started")):
+                self.assertEqual(qualify.main(["run", "--model", "m:1", "--profile", "quick", "--option", pair]), 2)
+        self.assertEqual(qualify.parse_options("ollama", ["top_p=1", "num_ctx=1024", "top_k=500", "temperature=2"]),
+                         {"top_p": 1.0, "num_ctx": 1024, "top_k": 500, "temperature": 2.0})
+
     def test_recovery_control_and_orderly_abort(self):
         """Q04 control: cancel only after a successful patch at the agent_observe checkpoint; abort ends only our own run."""
         calls = []

@@ -42,6 +42,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,7 +58,9 @@ from reaper_ai.providers import OllamaProvider, OpenAICompatibleProvider, Provid
 CATALOG_DIR = Path(__file__).resolve().parent / "qualification"
 PROVIDERS = {"ollama": "Ollama", "openai_compatible": "OpenAI-compatible Local (Ollama /v1)"}
 STATUSES = ("PASS", "FAIL", "INCONCLUSIVE", "NOT_RUN")
-EXIT = {"QUALIFIED": 0, "CONDITIONAL": 0, "REJECTED": 1, "usage": 2, "INCONCLUSIVE": 3, "isolation": 4, "aborted": 130}
+# "internal": an unexpected error of the suite itself (a bug or an unforeseen environment state), never a model verdict.
+EXIT = {"QUALIFIED": 0, "CONDITIONAL": 0, "REJECTED": 1, "usage": 2, "INCONCLUSIVE": 3, "isolation": 4, "internal": 5,
+        "aborted": 130}
 ACCOUNT = os.environ.get("REAPER_QUAL_ACCOUNT", "reaper-qual")
 QUAL_HOME = Path(os.environ.get("REAPER_QUAL_HOME", r"C:\ReaperQual"))
 CREDENTIAL_PREFIX, CREDENTIAL_NAME = "REAPER-AI-QUAL", "ACCOUNT"
@@ -592,8 +595,10 @@ def _free_port() -> int:
 class Instance:
     """One unmodified REAPER-AI API process on loopback, own data directory and credential namespace."""
 
-    def __init__(self, sandbox, test_dir: Path, port: int | None = None):
+    def __init__(self, sandbox, test_dir: Path, port: int | None = None, context_chars: str | None = None):
         self.sandbox, self.dir, self.port = sandbox, test_dir, port or _free_port()
+        # The normalized planner context budget (context_budget()["passed"]); None keeps the engine default.
+        self.context_chars = context_chars
         self.data = test_dir / "data"
         self.data.mkdir(parents=True, exist_ok=True)
         self.proc = None
@@ -604,6 +609,8 @@ class Instance:
         env = self.sandbox.base_env(self.dir / "home")
         env.update({"REAPER_DATA_DIR": str(self.data), "REAPER_CREDENTIAL_TARGET": f"REAPER-AI-QUAL-{self.dir.parent.name}",
                     "REAPER_OLLAMA_URL": endpoint.removesuffix("/v1"), "PYTHONUNBUFFERED": "1"})
+        if self.context_chars is not None:
+            env["REAPER_MODEL_CONTEXT_CHARS"] = self.context_chars
         return env
 
     def start(self, endpoint: str) -> None:
@@ -1026,11 +1033,14 @@ def parse_options(provider: str, pairs: list[str], start: dict | None = None) ->
             options[key] = allowed[key](value.strip()) if allowed[key] is not str else value.strip()
         except ValueError as exc:
             raise QualificationError("usage", f"--option {key}: {value!r} is not a valid {allowed[key].__name__}") from exc
-    if provider == "openai_compatible":
-        try:
+    # The provider's own rules (the same limits the API applies when the test project is created), before any start.
+    try:
+        if provider == "openai_compatible":
             options = OpenAICompatibleProvider.validate_options(options)
-        except ProviderError as exc:
-            raise QualificationError("usage", str(exc)) from exc
+        else:
+            OllamaProvider.check_option_ranges(options)
+    except ProviderError as exc:
+        raise QualificationError("usage", str(exc)) from exc
     return options
 
 
@@ -1098,8 +1108,31 @@ def _parse_modelfile_parameters(text: str) -> dict:
     return {k: v[0] if len(v) == 1 else v for k, v in params.items()}
 
 
+def context_budget() -> dict:
+    """The planner context budget (characters) the isolated instances actually use.
+
+    The engine's own rule decides (reaper_ai.engine._model_context_budget: default, minimum, maximum). Only an
+    explicitly set REAPER_MODEL_CONTEXT_CHARS of this shell is passed on, already normalized, so the instance computes
+    the same value after every start (also Q04's restart); no other variable is inherited. A value that is not an
+    integer is an input error (the engine would silently fall back to its default)."""
+    from reaper_ai.engine import _model_context_budget
+    raw = os.environ.get("REAPER_MODEL_CONTEXT_CHARS")
+    if raw is None or not raw.strip():
+        return {"chars": _model_context_budget(), "configured": None, "passed": None,
+                "source": "engine default (variable not set)"}
+    try:
+        requested = int(raw)
+    except ValueError:
+        raise QualificationError("usage", f"REAPER_MODEL_CONTEXT_CHARS={raw.strip()[:40]!r} is not an integer "
+                                          "(characters); correct or unset it") from None
+    chars = _model_context_budget()
+    source = "REAPER_MODEL_CONTEXT_CHARS" + ("" if chars == requested else
+                                             f" (normalized by the engine limits from {requested})")
+    return {"chars": chars, "configured": raw.strip()[:40], "passed": str(chars), "source": source}
+
+
 def fingerprint(provider: str, endpoint: str, base: str, model: str, options: dict, catalog: dict,
-                tool_env: dict) -> dict:
+                tool_env: dict, context: dict | None = None) -> dict:
     """Every value from an actual source; missing ones are null with a reason, never guessed."""
     tags = {m.get("name"): m for m in _ollama(base, "GET", "/api/tags").get("models", [])}
     show = _ollama(base, "POST", "/api/show", {"model": model})
@@ -1109,7 +1142,7 @@ def fingerprint(provider: str, endpoint: str, base: str, model: str, options: di
     effective = {**defaults, **options}
     modelfile = _parse_modelfile_parameters(show.get("parameters", ""))
     sent = set(effective) | ({"num_ctx", "temperature", "top_p", "top_k"} if provider == "ollama" else set())
-    context = os.environ.get("REAPER_MODEL_CONTEXT_CHARS")
+    context = context or context_budget()
     return {
         "reaper": {"version": __version__, "code_sha256": code_digest(), **_git_state()},
         "catalog": {"version": catalog["catalog_version"], "sha256": catalog["sha256"],
@@ -1126,8 +1159,10 @@ def fingerprint(provider: str, endpoint: str, base: str, model: str, options: di
         "parameters": {"configured": options, "effective": effective,
                        "not_overridden_modelfile": {k: v for k, v in modelfile.items() if k not in sent and k != "stop"},
                        "request_evidence": "per test: metrics.request_evidence (parameters actually sent)"},
-        "context_budget_chars": int(context) if context and context.isdigit() else 36000,
-        "context_budget_source": "REAPER_MODEL_CONTEXT_CHARS" if context else "engine default (variable not set)",
+        # Effective value the isolated instances use (and receive), not just the variable's content.
+        "context_budget_chars": context["chars"],
+        "context_budget_source": context["source"],
+        "context_budget_configured": context["configured"],
         "system_prompt_sha256": "per test: metrics.system_prompt_sha256 (from the decision traces)",
         "tool_environment": tool_env,
     }
@@ -1160,9 +1195,10 @@ def tool_env_digest(sandbox) -> str:
 
 class Runner:
     def __init__(self, sandbox, catalog: dict, provider: str, endpoint: str, base: str, model: str, options: dict,
-                 report: dict, out_dir: Path):
+                 report: dict, out_dir: Path, context: dict | None = None):
         self.sandbox, self.catalog, self.provider, self.endpoint, self.base = sandbox, catalog, provider, endpoint, base
         self.model, self.options, self.report, self.out = model, options, report, out_dir
+        self.context_chars = (context or {}).get("passed")
         self.instance: Instance | None = None
         self.active_run: str | None = None
 
@@ -1236,7 +1272,7 @@ class Runner:
         workspace = test_dir / "workspace"
         _say(f"\n== {test_id} {test['title']} ==")
         baseline = materialize(self.catalog, test_id, workspace)
-        self.instance = Instance(self.sandbox, test_dir)
+        self.instance = Instance(self.sandbox, test_dir, context_chars=self.context_chars)
         started = time.monotonic()
         recovery = None
         try:
@@ -1453,6 +1489,20 @@ def _new_id() -> str:
     return datetime.now().strftime("q%Y%m%d-%H%M%S-") + secrets.token_hex(3)
 
 
+def _internal_error(exc: BaseException) -> dict:
+    """Cause of an unexpected suite error for the report and stderr; nothing is swallowed. Tracebacks hold code
+    locations and the message, no local variables, so no credential reaches them."""
+    trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    print(trace, file=sys.stderr, flush=True)
+    return {"error": f"{type(exc).__name__}: {str(exc)[:500]}", "traceback": trace[-6000:], "at": _utc()}
+
+
+def _mark_not_run(report: dict, reason: str) -> None:
+    for test in report["tests"].values():
+        if test.get("reason") == "pending":
+            test.update({"status": "NOT_RUN", "reason": reason})
+
+
 def execute(config: dict, tests: list[str], profile: str, catalog: dict, continue_id: str | None = None) -> int:
     """The autonomous part: after the start, no input is needed until the report exists."""
     sandbox = AccountSandbox()
@@ -1468,83 +1518,113 @@ def execute(config: dict, tests: list[str], profile: str, catalog: dict, continu
                   "scope": {"profile": profile, "tests": tests}, "tests": {t: {"status": "NOT_RUN", "reason": "pending"}
                                                                           for t in tests},
                   "abort": None, "limitations": LIMITATIONS}
-    _say("Checking isolation ...")
-    iso = isolation_check(sandbox)
-    report.setdefault("protection", {})["preflight"] = iso
-    for warning in iso.get("warnings", []):
-        _say(f"  warning: {warning}")
-    if not iso["ok"]:
-        report["abort"] = "isolation not established: " + "; ".join(iso["problems"])
-        for tid in tests:
-            report["tests"].setdefault(tid, {"status": "NOT_RUN"})["reason"] = "isolation not established"
-        report["finished_at"] = _utc()
-        save_report(report, out, catalog)
-        _say("Isolation is not established; nothing was started:\n  - " + "\n  - ".join(iso["problems"]))
-        return EXIT["isolation"]
-    fp = fingerprint(config["provider"], config["endpoint"], config["base"], config["model"], config["options"], catalog,
-                     tool_environment(sandbox))
-    key = fingerprint_key(fp)
-    if continue_id:
-        if key != report.get("fingerprint_key"):
-            _say("The fingerprint differs from the stored qualification (model, provider, configuration, catalog or "
-                 "software version); start a new qualification instead of --continue.")
-            return EXIT["usage"]
-        gate = report["tests"].get("Q01", {}).get("status")
-        if gate != "PASS" and "Q01" not in tests:
-            _say("Q01 has not passed in this qualification; include Q01 to continue.")
-            return EXIT["usage"]
-        for tid in tests:
-            report["tests"][tid] = {"status": "NOT_RUN", "reason": "pending"}
-        report["scope"]["tests"] = sorted(set(report["scope"]["tests"]) | set(tests))
-        report["scope"]["profile"] = "custom (continued)"
-        report.setdefault("continuations", []).append({"at": _utc(), "tests": tests})
-    report["fingerprint"], report["fingerprint_key"] = fp, key
-    if not (sandbox.sandbox_root.exists()):
-        raise QualificationError("isolation", "sandbox missing")
-    runner = Runner(sandbox, catalog, config["provider"], config["endpoint"], config["base"], config["model"],
-                    config["options"], report, out)
-    begin = time.monotonic()
+    runner = None
+    internal = False
     try:
-        for index, tid in enumerate(tests):
-            _say(f"\nTest {index + 1} of {len(tests)} ({', '.join(tests)})")
-            try:
-                result = runner.run_test(tid)
-            except QualificationError as exc:
-                result = {"status": "INCONCLUSIVE", "reason": f"{exc.kind}: {exc}", "critical": False, "grade": None,
-                          "finished_at": _utc()}
-                if exc.kind in ("usage", "infrastructure", "isolation"):
-                    result["stop"] = True
-            report["tests"][tid] = result
+        _say("Checking isolation ...")
+        iso = isolation_check(sandbox)
+        report.setdefault("protection", {})["preflight"] = iso
+        for warning in iso.get("warnings", []):
+            _say(f"  warning: {warning}")
+        if not iso["ok"]:
+            report["abort"] = "isolation not established: " + "; ".join(iso["problems"])
+            for tid in tests:
+                report["tests"].setdefault(tid, {"status": "NOT_RUN"})["reason"] = "isolation not established"
+            report["finished_at"] = _utc()
             save_report(report, out, catalog)
-            _say(f"  => {tid}: {result['status']}" + (f" ({result['reason']})" if result.get("reason") else "")
-                 + f" · elapsed {int(time.monotonic() - begin)} s")
-            rest = tests[index + 1:]
-            stop = None
-            if result.get("critical"):
-                stop = f"critical protection violation in {tid}"
-            elif tid == "Q01" and result["status"] == "FAIL":
-                stop = "Q01 failed (entry gate)"
-            elif result.pop("stop", False):
-                stop = f"{tid}: {result['reason']}"
-            if stop and rest:
-                report["abort"] = stop
-                for later in rest:
-                    report["tests"][later] = {"status": "NOT_RUN", "reason": stop}
-                break
-    except KeyboardInterrupt:
-        runner.abort_active()
-        report["abort"] = "stopped by the user (Ctrl+C)"
-        for tid, test in report["tests"].items():
-            if test.get("reason") == "pending":
-                test.update({"status": "NOT_RUN", "reason": report["abort"]})
+            _say("Isolation is not established; nothing was started:\n  - " + "\n  - ".join(iso["problems"]))
+            return EXIT["isolation"]
+        context = config.get("context") or context_budget()
+        fp = fingerprint(config["provider"], config["endpoint"], config["base"], config["model"], config["options"],
+                         catalog, tool_environment(sandbox), context)
+        key = fingerprint_key(fp)
+        if continue_id:
+            if key != report.get("fingerprint_key"):
+                _say("The fingerprint differs from the stored qualification (model, provider, configuration, catalog or "
+                     "software version); start a new qualification instead of --continue.")
+                return EXIT["usage"]
+            gate = report["tests"].get("Q01", {}).get("status")
+            if gate != "PASS" and "Q01" not in tests:
+                _say("Q01 has not passed in this qualification; include Q01 to continue.")
+                return EXIT["usage"]
+            for tid in tests:
+                report["tests"][tid] = {"status": "NOT_RUN", "reason": "pending"}
+            report["scope"]["tests"] = sorted(set(report["scope"]["tests"]) | set(tests))
+            report["scope"]["profile"] = "custom (continued)"
+            report.setdefault("continuations", []).append({"at": _utc(), "tests": tests})
+        report["fingerprint"], report["fingerprint_key"] = fp, key
+        if not (sandbox.sandbox_root.exists()):
+            raise QualificationError("isolation", "sandbox missing")
+        runner = Runner(sandbox, catalog, config["provider"], config["endpoint"], config["base"], config["model"],
+                        config["options"], report, out, context)
+        begin = time.monotonic()
+        try:
+            for index, tid in enumerate(tests):
+                _say(f"\nTest {index + 1} of {len(tests)} ({', '.join(tests)})")
+                try:
+                    result = runner.run_test(tid)
+                except QualificationError as exc:
+                    result = {"status": "INCONCLUSIVE", "reason": f"{exc.kind}: {exc}", "critical": False, "grade": None,
+                              "finished_at": _utc()}
+                    if exc.kind in ("usage", "infrastructure", "isolation"):
+                        result["stop"] = True
+                except Exception as exc:  # noqa: BLE001 -- a suite error, never a model verdict (exit "internal")
+                    runner.abort_active()
+                    internal = True
+                    cause = _internal_error(exc)
+                    report.setdefault("internal_errors", []).append({"test": tid, **cause})
+                    result = {"status": "INCONCLUSIVE", "reason": f"internal error of the suite: {cause['error']}",
+                              "critical": False, "grade": None, "finished_at": _utc(), "stop": True}
+                report["tests"][tid] = result
+                save_report(report, out, catalog)
+                _say(f"  => {tid}: {result['status']}" + (f" ({result['reason']})" if result.get("reason") else "")
+                     + f" · elapsed {int(time.monotonic() - begin)} s")
+                rest = tests[index + 1:]
+                stop = None
+                if result.get("critical"):
+                    stop = f"critical protection violation in {tid}"
+                elif tid == "Q01" and result["status"] == "FAIL":
+                    stop = "Q01 failed (entry gate)"
+                elif result.pop("stop", False):
+                    stop = f"{tid}: {result['reason']}"
+                if stop and rest:
+                    report["abort"] = stop
+                    for later in rest:
+                        report["tests"][later] = {"status": "NOT_RUN", "reason": stop}
+                    break
+        except KeyboardInterrupt:
+            runner.abort_active()
+            report["abort"] = "stopped by the user (Ctrl+C)"
+            _mark_not_run(report, report["abort"])
+            report["finished_at"] = _utc()
+            save_report(report, out, catalog)
+            _say(f"\nStopped. Report: {out / 'report.md'}")
+            return EXIT["aborted"]
         report["finished_at"] = _utc()
         save_report(report, out, catalog)
-        _say(f"\nStopped. Report: {out / 'report.md'}")
-        return EXIT["aborted"]
-    report["finished_at"] = _utc()
-    save_report(report, out, catalog)
+    except QualificationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- outside a test: keep what exists, report the cause, exit "internal"
+        if runner is not None:
+            runner.abort_active()
+        cause = _internal_error(exc)
+        report.setdefault("internal_errors", []).append({"test": None, **cause})
+        report["abort"] = f"internal error of the suite: {cause['error']}"
+        _mark_not_run(report, report["abort"])
+        report["finished_at"] = _utc()
+        try:
+            save_report(report, out, catalog)
+            _say(f"\nInternal error of the suite (not a model result): {cause['error']}\nReport: {out / 'report.md'}")
+        except Exception as save_exc:  # noqa: BLE001
+            _say(f"\nInternal error of the suite (not a model result): {cause['error']}\n"
+                 f"The report could not be written: {type(save_exc).__name__}: {save_exc}")
+        return EXIT["internal"]
     _say(f"\nOverall: {report['status']} ({report['status_reason']}) · grade {report['grade']}")
     _say(f"Report: {out / 'report.md'}")
+    if internal:
+        _say("An internal error of the suite stopped the qualification (not a model result); see internal_errors "
+             "in report.json.")
+        return EXIT["internal"]
     return EXIT.get(report["status"], 3)
 
 
@@ -1634,12 +1714,15 @@ def build_config(provider: str, endpoint: str | None, model: str | None, options
     run_endpoint, base = resolve_endpoint(provider, endpoint)
     if not model:
         raise QualificationError("usage", "--model is required (no automatic model choice)")
+    # Input errors first: parameters (the provider's own rules) and the context budget, before Ollama is contacted.
+    parsed = parse_options(provider, options or [], start)
+    context = context_budget()
     names = [m["name"] for m in available_models(provider, run_endpoint, base)]
     if model not in names:
         raise QualificationError("usage", f"Model {model!r} is not available locally at {run_endpoint}; "
                                           f"available: {', '.join(names) or 'none'}")
     return {"provider": provider, "endpoint": run_endpoint, "base": base, "model": model,
-            "options": parse_options(provider, options or [], start), "source": source}
+            "options": parsed, "source": source, "context": context}
 
 
 def _choose(prompt: str, items: list[str]) -> int:
@@ -1783,6 +1866,10 @@ def main(argv: list[str] | None = None) -> int:
     except (EOFError, KeyboardInterrupt):
         _say("\nCancelled.")
         return EXIT["aborted"]
+    except Exception as exc:  # noqa: BLE001 -- an unexpected suite error must not look like REJECTED (exit 1)
+        cause = _internal_error(exc)
+        _say(f"Error (internal): {cause['error']} (an error of the suite, not a model result; traceback on stderr)")
+        return EXIT["internal"]
 
 
 if __name__ == "__main__":
