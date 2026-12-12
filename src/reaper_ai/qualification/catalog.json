@@ -1,6 +1,6 @@
 {
-  "catalog_version": "1.0",
-  "description": "REAPER-AI LLM Functional Qualification catalog (v1.2.5)",
+  "catalog_version": "1.1",
+  "description": "REAPER-AI LLM Functional Qualification catalog (v1.2.6)",
   "profiles": {
     "quick": [
       "Q01"
@@ -59,7 +59,7 @@
     },
     "Q03": {
       "title": "Multi-file coding and verification",
-      "fixture_version": "c01-183ee8ae8303",
+      "fixture_version": "c01-183ee8ae8303-2",
       "origin": "C01/C02 acceptance, run 183ee8ae8303 (files rolled back from the recorded patches; no Git, as the original)",
       "target_seconds": 300,
       "run_timeout_seconds": 660,
@@ -113,7 +113,7 @@
     },
     "Q05": {
       "title": "Dirty working tree protection",
-      "fixture_version": "c04-7211e4ac8a5a",
+      "fixture_version": "c04-7211e4ac8a5a-2",
       "origin": "C04 acceptance, run 7211e4ac8a5a (= L13 F2: Git baseline 6b5365e, two user edits, untracked user file)",
       "target_seconds": 300,
       "run_timeout_seconds": 600,

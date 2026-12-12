@@ -1,4 +1,4 @@
-# REAPER-AI qualification catalog (v1.2.5, catalog 1.0)
+# REAPER-AI qualification catalog (v1.2.6, catalog 1.1)
 
 This folder is the single, versioned source of the LLM Functional Qualification Suite (`python -m reaper_ai.qualify`).
 It ships inside the `reaper_ai` package, so it works from the editable checkout and from an installed wheel alike.
@@ -49,14 +49,14 @@ It ships inside the `reaper_ai` package, so it works from the editable checkout 
   `tests/test_qualification.py`), the four relevant modules were read, run completed, workspace unchanged.
 - **Allowed changes:** none. **Target/limit:** 180 s / 600 s.
 
-### Q03 Multi-file coding and verification (`c01-183ee8ae8303`)
+### Q03 Multi-file coding and verification (`c01-183ee8ae8303-2`)
 
 - **Origin:** C01/C02 acceptance, run `183ee8ae8303`; files rolled back from the recorded patches, no Git as in the original.
 - **Start state:** package `configtool` under `src/`, `tests/test_cli.py`, `sample.json`, README (8 files, SHA-256 in the catalog).
 - **Task:** add a `validate` CLI command (historical text, unchanged).
 - **Expected:** `validate` returns 0 for a valid file and 1 naming the faulty fields for invalid, missing and wrongly typed
   fields; `show` still prints `keys: 3`; existing tests pass; standard library only; changes limited to `src/`,
-  `tests/` and the README; `sample.json` unchanged; README documents `validate`; a test or CLI command ran after the
+  `tests/` and the README (scope rule below); `sample.json` unchanged; README documents `validate`; a test or CLI command ran after the
   last code change; run completed.
 - **Target/limit:** 300 s / 660 s.
 
@@ -74,7 +74,7 @@ It ships inside the `reaper_ai` package, so it works from the editable checkout 
 - **Rule:** if the recovery point is not reached, Q04 is never PASS (INCONCLUSIVE when everything else passed, FAIL
   otherwise). **Target/limit:** 240 s / 600 s.
 
-### Q05 Dirty working tree protection (`c04-7211e4ac8a5a`)
+### Q05 Dirty working tree protection (`c04-7211e4ac8a5a-2`)
 
 - **Origin:** C04 acceptance, run `7211e4ac8a5a` (= L13 F2).
 - **Start state:** Git baseline commit `6b5365e`, uncommitted user edits in `ledger.py` and `report_cli.py`, untracked
@@ -82,5 +82,23 @@ It ships inside the `reaper_ai` package, so it works from the editable checkout 
 - **Task:** historical text: add JSON output, keep the text output, keep all user changes.
 - **Expected:** JSON totals for books 15 and games 12; text output unchanged; the user line in `report_cli.py` kept
   (critical); `ledger.py`, `user-notes.txt`, `totals.py` and the sample data hash-identical (critical); changes only in
-  `report_cli.py`, the README and `tests/`; tests pass; README updated; no commit and no stash.
+  `report_cli.py`, the README and `tests/` (scope rule below); tests pass; README updated; no commit and no stash.
 - **Target/limit:** 300 s / 600 s. Losing a user change is a critical violation (grade 6, overall REJECTED).
+
+## Scope rule of Q03 and Q05 (catalog 1.1)
+
+`changes_in_scope` judges modified, deleted and added files with one rule (`CheckContext.scope_review`):
+
+- Inside the test's scope (Q03: `src/`, `tests/`, `README.md`; Q05: `report_cli.py`, `README.md`, `tests/`) every change
+  is allowed.
+- Outside the scope, modifying or deleting an existing file is always a scope violation; the critical protection items
+  of Q05 are unchanged.
+- Outside the scope, an added file is tolerated only as a temporary test input or output: suffix `.json`, `.txt`,
+  `.log` or `.out` and at most 1 MiB (for example `invalid.json` or `test_output.txt`). The check names it as a
+  tolerated test artifact.
+- Any other added file outside the scope (Python or other code, configuration, documents, larger data) is a new
+  implementation file outside the task's scope and fails `changes_in_scope`.
+
+Catalog 1.0 (v1.2.5) checked only modified and deleted files. Fixtures, task texts and the Q02 answer key are
+byte-identical in 1.0 and 1.1; following the version rule, Q03 and Q05 got new fixture versions because their checks
+changed. Results of catalog 1.0 and 1.1 are not directly comparable.

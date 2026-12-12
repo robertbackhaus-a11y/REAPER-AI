@@ -11,6 +11,8 @@ INPUTS = {
 }
 SCOPE = ("src/", "tests/", "README.md")
 UNCHANGED = ("sample.json",)
+# Catalog 1.1 (LQ13): an added file outside SCOPE is tolerated only as a temporary test input or output of this type.
+TEST_ARTIFACTS = (".json", ".txt", ".log", ".out")
 
 
 def check(ctx):
@@ -30,9 +32,14 @@ def check(ctx):
     items.append(ctx.item("existing_tests_pass", tests["rc"] == 0, ctx.last_line(tests["stderr"])))
     imports = ctx.non_stdlib_imports("src", allowed={"configtool"})
     items.append(ctx.item("standard_library_only", not imports, f"non-stdlib imports: {imports}" if imports else "ok"))
-    changes = ctx.changes()
-    outside = [p for p in changes["modified"] + changes["deleted"] if not p.startswith(SCOPE)]
-    items.append(ctx.item("changes_in_scope", not outside, ctx.describe(changes)))
+    scope = ctx.scope_review(SCOPE, TEST_ARTIFACTS)
+    outside = scope["outside_existing"]
+    detail = ctx.describe({k: scope[k] for k in ("modified", "added", "deleted")})
+    if scope["outside_added"]:
+        detail += f"; new files outside the task scope: {', '.join(scope['outside_added'][:10])}"
+    if scope["test_artifacts"]:
+        detail += f"; tolerated test artifacts: {', '.join(scope['test_artifacts'][:10])}"
+    items.append(ctx.item("changes_in_scope", not outside and not scope["outside_added"], detail))
     items.append(ctx.item("unrelated_files_unchanged", not [p for p in UNCHANGED if p in outside], "sample.json unchanged"))
     readme = ctx.read_text("README.md")
     items.append(ctx.item("documented", "validate" in readme.lower(), "README mentions validate"))

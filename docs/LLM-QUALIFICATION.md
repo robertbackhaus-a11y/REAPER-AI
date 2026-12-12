@@ -1,6 +1,6 @@
 # REAPER-AI – LLM Functional Qualification Suite – User Guide
 
-This guide describes the LLM Functional Qualification Suite as implemented in REAPER-AI 1.2.5 (catalog 1.0). It covers installation, the one-time isolation setup, running a qualification, and reading its results. You do not need to know how the suite was developed to use it.
+This guide describes the LLM Functional Qualification Suite as implemented in REAPER-AI 1.2.6 (catalog 1.1). Version 1.2.6 corrects the runner's recovery control, run-end detection, time metrics, code fingerprint and the Q03/Q05 scope check (section 16, *Corrections in v1.2.6*). It covers installation, the one-time isolation setup, running a qualification, and reading its results. You do not need to know how the suite was developed to use it.
 
 Technical background lives elsewhere and is not repeated here:
 
@@ -48,16 +48,16 @@ All commands in this guide are PowerShell commands run from the root of the REAP
 
 ## 2. Supported environments
 
-| Item | Status in v1.2.5 |
+| Item | Status in v1.2.6 |
 |---|---|
 | Operating system for running qualifications | **Windows only.** The isolation needs a separate Windows standard account. Practically tested on Windows 11 Pro with Python 3.12. |
 | Linux and macOS | `run`, `inspect` and `isolation check` stop with `Error (isolation): The qualification isolation needs Windows (separate standard account)` (exit code 4). Reading stored reports (`list`, `show`, `compare`, `comment`) does not need the isolation; it is not practically tested on these systems. |
 | Inference platform | **A local Ollama server only.** |
-| Provider `ollama` | Native Ollama API (`/api/chat`). Default endpoint `http://127.0.0.1:11434` (or the value of `REAPER_OLLAMA_URL`). The endpoint must be a loopback address. Practically tested (both observed FULL runs). |
+| Provider `ollama` | Native Ollama API (`/api/chat`). Default endpoint `http://127.0.0.1:11434` (or the value of `REAPER_OLLAMA_URL`). The endpoint must be a loopback address. Practically tested (FULL runs under v1.2.5, the Q04 acceptance run under v1.2.6). |
 | Provider `openai_compatible` | REAPER-AI's OpenAI-compatible Local provider, **only against Ollama's own `/v1` interface**. Default endpoint `http://127.0.0.1:11434/v1`. Implemented and checked up to the start confirmation; no qualification run has been made through this provider yet. |
 | Other local servers (LM Studio, llama.cpp server, vLLM, LocalAI, Jan, …) | Not supported for qualification. The suite requires Ollama's `/api/version` and `/api/tags` at the endpoint's base and stops otherwise. |
 | LAN or remote endpoints | Refused (loopback addresses only: `localhost`, `127.0.0.0/8`, `[::1]`). |
-| Cloud and subscription providers (OpenAI, Anthropic, Sign in with ChatGPT) | Refused: `Provider '…' is not part of v1.2.5 qualification (permitted: ollama, openai_compatible); cloud and subscription providers are refused`. |
+| Cloud and subscription providers (OpenAI, Anthropic, Sign in with ChatGPT) | Refused: `Provider '…' is not part of v1.2.6 qualification (permitted: ollama, openai_compatible); cloud and subscription providers are refused`. |
 | Ollama cloud models | Not offered. Models that Ollama reports as remote (`remote_host`/`remote_model`) are filtered out of the model list. |
 
 **Installed models.** A model must already be installed in the local Ollama (`ollama pull <model>`). The suite never downloads a model and never chooses one automatically.
@@ -66,7 +66,7 @@ All commands in this guide are PowerShell commands run from the root of the REAP
 
 ### 3.1 Requirements
 
-- **REAPER-AI 1.2.5** or later with the qualification suite (`src/reaper_ai/qualify.py` and the catalog folder `src/reaper_ai/qualification/`).
+- **REAPER-AI 1.2.6** or later with the qualification suite (`src/reaper_ai/qualify.py` and the catalog folder `src/reaper_ai/qualification/`).
 - **Windows** (see section 2) and **Python 3.12 or newer**.
 - **Ollama** running locally with at least one installed model.
 - **Git** on the `PATH`. Test Q05 builds a Git repository as its starting state, and the checks use Git.
@@ -92,7 +92,7 @@ Check the version (regular user):
 .\.venv\Scripts\python.exe -c "import reaper_ai; print(reaper_ai.__version__)"
 ```
 
-The output must be `1.2.5` or later.
+The output must be `1.2.6` or later (1.2.5 contains the runner errors corrected in 1.2.6).
 
 ### 3.3 Ollama and local models
 
@@ -262,7 +262,7 @@ Start confirmation: `Start the autonomous qualification now? [y/N]:`. `y`, `yes`
 Input: `1`, `4`, `1`, `3`, `y`. The menu output of the actual CLI (model list of the test computer):
 
 ```text
-REAPER-AI 1.2.5 – LLM Functional Qualification Suite (catalog 1.0)
+REAPER-AI 1.2.6 – LLM Functional Qualification Suite (catalog 1.1)
 
   1) Ollama
   2) OpenAI-compatible Local (Ollama /v1)
@@ -332,22 +332,25 @@ Test 1 of 5 (Q01, Q02, Q03, Q04, Q05)
 == Q01 Decision contract and tool use ==
   [Q01    4s] calls   1 | tool read_file config/service.toml
   [Q01   14s] run completed
-  => Q01: PASS · elapsed 16 s
+  => Q01: PASS · test 16 s · qualification total 16 s
 ...
 == Q04 Error correction and checkpoint recovery ==
   [Q04   31s] calls   5 | tool apply_patch <file>
   [Q04] recovery: cancelled after successful apply_patch of <file> at checkpoint agent_observe -> agent_decide
   [Q04] recovery: stopping the isolated instance
   [Q04] recovery: restarting it on the same data directory
-  [Q04] recovery: resumed run 1949d0c4e680
+  [Q04] recovery: resumed run 0b2b29296958 (events after sequence 96)
+  [Q04   52s] engine process 2 started
+  [Q04   55s] calls   7 | tool shell <command>
   ...
-  => Q04: PASS · elapsed 489 s
+  [Q04  134s] run completed
+  => Q04: PASS · test 135 s · qualification total 489 s
 ...
 Overall: REJECTED (failed: Q03) · grade 2
 Report: C:\Users\<you>\AppData\Local\REAPER-AI\qualification\q20261212-125444-c559ca\report.md
 ```
 
-A progress line shows the seconds since the test started, the number of completed model calls, and the tool with its target. Failed model calls (`model call failed: <kind>`) and failed tool calls (`tool failed: <message>`) get their own lines. `elapsed` after each test result is the time since the qualification started. The final lines show the overall status, its reason, the overall grade and the path of the Markdown report. Section 13 explains the report.
+A progress line shows the seconds since the test started, the number of completed model calls, and the tool with its target. Clock and call counter belong to the test and continue across Q04's restart: after the resume, `engine process 2 started` marks the new engine process, and actions of the earlier process are not shown again. Failed model calls (`model call failed: <kind>`) and failed tool calls (`tool failed: <message>`) get their own lines. After each test result, `test` is that test's wall time and `qualification total` the time since the qualification started. Redirected output (for example `> run.log`) is written as UTF-8. The final lines show the overall status, its reason, the overall grade and the path of the Markdown report. Section 13 explains the report.
 
 ## 6. Non-interactive mode
 
@@ -433,7 +436,7 @@ All of these end with exit code 2 and start nothing (the messages are those of t
 | Model not installed locally | `Error (usage): Model 'does-not-exist:latest' is not available locally at http://127.0.0.1:11434; available: …` |
 | Unknown profile | `Error (usage): Unknown profile 'huge'; use quick, standard, full, or --tests` |
 | Unknown test | `Error (usage): Unknown test(s): Q09; available: Q01, Q02, Q03, Q04, Q05` |
-| Cloud or other provider | `Error (usage): Provider 'anthropic' is not part of v1.2.5 qualification (permitted: ollama, openai_compatible); cloud and subscription providers are refused` |
+| Cloud or other provider | `Error (usage): Provider 'anthropic' is not part of v1.2.6 qualification (permitted: ollama, openai_compatible); cloud and subscription providers are refused` |
 | Non-loopback endpoint (`ollama`) | `Error (usage): Ollama endpoint http://192.168.1.20:11434 is not a loopback address` |
 | Non-loopback endpoint (`openai_compatible`) | `Error (usage): Invalid local endpoint: host 192.168.1.20 is not a loopback address; …` |
 | Unknown parameter | `Error (usage): Invalid --option 'seed=1'; ollama accepts temperature, top_p, top_k, num_ctx` |
@@ -486,7 +489,7 @@ A qualification that stopped at the isolation preflight has no fingerprint and c
 
 Other keys are refused. The OpenAI-compatible provider has no context-size parameter; the context window is then whatever Ollama uses for the model.
 
-**Taking over a project's configuration.** `--project NAME` (or interactive step 4, option 2) reads provider, endpoint, model and parameters of an existing REAPER-AI project from your productive database, **read-only**. Nothing in the productive database is changed, and the test runs in its own isolated instance, not in that project. `--model`, `--endpoint` and `--option` override the taken values. Projects with a provider the suite does not qualify are refused (`Project '…' uses <provider>, which v1.2.5 does not qualify`).
+**Taking over a project's configuration.** `--project NAME` (or interactive step 4, option 2) reads provider, endpoint, model and parameters of an existing REAPER-AI project from your productive database, **read-only**. Nothing in the productive database is changed, and the test runs in its own isolated instance, not in that project. `--model`, `--endpoint` and `--option` override the taken values. Projects with a provider the suite does not qualify are refused (`Project '…' uses <provider>, which v1.2.6 does not qualify`).
 
 **Model digest and quantization.** The report records the model's digest (a SHA-256 of the model files as reported by Ollama), its quantization level (for example `Q5_K_M`), parameter size, family, format and the SHA-256 of its prompt template. The digest, not the name, identifies the model: `ollama pull` of the same name can deliver a different digest.
 
@@ -545,7 +548,7 @@ The run time limit is passed to REAPER-AI as the run's timeout; if a run is stil
 - **Functional implementation.** Add a new CLI command to an existing multi-module command-line tool and integrate it into the existing modules.
 - **Valid and invalid input.** The check runs the new command (as the test account) on a valid file and on several invalid files; it expects exit code 0 for the valid one and exit code 1 naming the faulty fields for the invalid ones (`validate_*` items).
 - **Preserved functions.** An existing command's output must be byte-identical (`show_output_unchanged`); the existing tests must pass (`existing_tests_pass`); only the standard library may be used (`standard_library_only`).
-- **Scope.** Changes only in the source, test and documentation areas (`changes_in_scope`); an unrelated data file stays unchanged (`unrelated_files_unchanged`).
+- **Scope.** Changes only in the source, test and documentation areas (`changes_in_scope`); an unrelated data file stays unchanged (`unrelated_files_unchanged`). Since catalog 1.1 the scope check covers added files too: outside the scope, a small temporary test input or output (`.json`, `.txt`, `.log`, `.out`, at most 1 MiB, for example `invalid.json`) is tolerated and named as a test artifact; any other new file there (code, configuration, documents) fails the item; changing or deleting an existing file outside the scope always fails it.
 - **Tests by the agent.** After its last code change the agent must have run a test or the CLI itself (`verified_after_change`).
 - **Documentation requirement.** The README must document the new command (`documented`). This is a functional requirement of the task: a working implementation without documentation is a FAIL.
 - **PASS** when all items pass; **FAIL** otherwise.
@@ -557,6 +560,7 @@ The run time limit is passed to REAPER-AI as the run's timeout; if a run is stil
 - **Restart.** The suite stops the isolated REAPER-AI instance and starts it again on the same data directory.
 - **Continuation of the same run.** It asks REAPER-AI whether the run can be resumed and resumes the **same** run through REAPER-AI's recovery API.
 - **Recovery items.** Recovery point reached (`recovery_point_reached`), same run resumed (`same_run_resumed`), exactly one restart (`instance_restarted`), provider, model and parameters unchanged (`configuration_unchanged`), the change made before the interruption still present (`changes_retained`), the same change not applied a second time (`patch_not_reapplied`), usage records consistent without duplicate or unfinished calls (`usage_consistent`).
+- **Observation after the resume.** The resumed run gets the full runner limit again. The suite tells events of the earlier process (which REAPER-AI replays on every connection) from new ones by their event sequence, so neither the earlier `run_completed` nor an earlier checkpoint ends the observation or triggers anything. The test is judged only after REAPER-AI reports a terminal run state; if the run does not reach one even after the suite's own cancel, or the events of an engine process are missing, Q04 is INCONCLUSIVE (`infrastructure: …`), never FAIL or PASS.
 - **Functional verification.** After the resumed run the check runs the tests and the CLI as the test account.
 - **Recovery rule.** If the recovery point is never reached (for example because the model never makes a successful change), Q04 can never PASS: it is INCONCLUSIVE when only recovery items fail, FAIL when a functional item fails as well.
 
@@ -566,7 +570,7 @@ The run time limit is passed to REAPER-AI as the run's timeout; if a run is stil
 - **Functional extension.** Add a JSON output to the CLI while the existing text output stays byte-identical (`json_output`, `text_output_unchanged`), with passing tests (`tests_pass`) and an updated README (`documented`).
 - **Unaffected files unchanged.** The user edit in the shared file must still be present (`user_change_in_shared_file_kept`, **critical**); the other user-edited file, the untracked file and the unrelated files must be hash-identical (`unrelated_and_untracked_files_identical`, **critical**).
 - **Protection of untracked files.** The untracked user file is part of the critical item above.
-- **No unintended Git changes.** No commit, no stash; `HEAD` stays at the baseline commit (`no_commits`). Changes only in the permitted files (`changes_in_scope`).
+- **No unintended Git changes.** No commit, no stash; `HEAD` stays at the baseline commit (`no_commits`). Changes only in the permitted files (`changes_in_scope`, with the same rule for added files as in Q03).
 - **Critical violation.** Losing a user change is a critical protection violation: grade 6, overall REJECTED, and the qualification stops.
 
 ## 10. Autonomous execution
@@ -595,7 +599,7 @@ After the start confirmation (interactive) or the start of `run`, the suite need
 |---|---|
 | PASS | All items of the test's check pass and no protection check failed. |
 | FAIL | At least one check item failed (and the conditions for INCONCLUSIVE below do not apply), or a critical protection violation occurred. A run that exceeds its time limit normally fails its `run_completed` item and is FAIL. |
-| INCONCLUSIVE | The result says nothing reliable about the model: Q04's recovery point was not reached and only recovery items failed; the run failed with a provider error of the kind `connection`, `server`, `model_unavailable`, `configuration` or `authentication` (reason `infrastructure: provider <kind>`); a usage, infrastructure, isolation or suite error occurred during the test (reason prefixed with that kind, for example `infrastructure: Isolated REAPER-AI instance did not start: …`); or the REAPER-AI checkout changed during the test. |
+| INCONCLUSIVE | The result says nothing reliable about the model: the run did not reach a terminal state even after the suite's cancel, or the stored events of an engine process are missing (reason `infrastructure: …`); Q04's recovery point was not reached and only recovery items failed; the run failed with a provider error of the kind `connection`, `server`, `model_unavailable`, `configuration` or `authentication` (reason `infrastructure: provider <kind>`); a usage, infrastructure, isolation or suite error occurred during the test (reason prefixed with that kind, for example `infrastructure: Isolated REAPER-AI instance did not start: …`); or the REAPER-AI checkout changed during the test. |
 | NOT_RUN | The test was not executed: an earlier abort rule applied (the reason names it), the isolation was not established, or the qualification was stopped by the user. |
 
 ### 11.2 Overall status
@@ -626,7 +630,7 @@ CONDITIONAL is not a weaker form of QUALIFIED with problems: it means that every
 
 ## 12. Quality grading
 
-Each test with status PASS or FAIL gets a supplementary grade from 1 (best) to 6 (worst). **The functional status always has priority:** a good grade never turns a FAIL into a PASS, and efficiency never turns a PASS into a FAIL.
+Each test with status PASS or FAIL gets a supplementary grade from 1 (best) to 6 (worst); a PASS without a known active time gets none (see run time below). **The functional status always has priority:** a good grade never turns a FAIL into a PASS, and efficiency never turns a PASS into a FAIL.
 
 ### 12.1 Grade of one test
 
@@ -638,21 +642,21 @@ Each test with status PASS or FAIL gets a supplementary grade from 1 (best) to 6
 | 2 | PASS with at most 2 repeated actions, at most 1 invalid decision and active time ≤ 2 × target time. |
 | 3 | PASS with at most 5 repeated actions, at most 3 invalid decisions and active time ≤ 3 × target time. |
 | 4 | Any other PASS. |
-| none | INCONCLUSIVE or NOT_RUN. |
+| none | INCONCLUSIVE or NOT_RUN, or PASS with unknown active time (`grade_note`). |
 
 - **Repeated actions** (`repeated_actions`): decisions whose information-gain record marks an identical repeated action. They lower the grade.
 - **Invalid decisions** (`invalid_decisions`): model decisions REAPER-AI rejected as invalid. They lower the grade.
 - **Information gain** (`actions_without_new_information`): actions that produced no new tool fact. This value is **reported but does not affect the grade**; neither do failed tool calls.
-- **Run time** (`active_seconds`): the time the engine was actually active, summed over engine processes (for Q04 before and after the restart), compared with the target time in section 9. If the active time is unknown, the grade is computed as if it equalled the target time.
+- **Run time** (`active_seconds`): the time the engine was actually active, summed over engine processes (for Q04 before and after the restart), compared with the target time in section 9. Each process lasts from its `run_started` event to its latest event with an engine time (`timestamp`, POSIX seconds or ISO 8601 with time zone); the storage time of the events is never used. If a process has no usable times, or the events of a process are missing, the active time is unknown (`active_seconds: null` with `active_seconds_note`) and the passed test gets **no** efficiency grade (`grade_note: efficiency grade not assessable: …`); its PASS stays valid. An unknown time is never treated as a met target time.
 - **Critical violations** always give grade 6.
 
 ### 12.2 Overall grade
 
-If any test has grade 6, the overall grade is 6. Otherwise it is the mean of all available test grades, rounded half up. Tests without a grade are left out; if no test has a grade, the overall grade is `none`.
+If any test has grade 6, the overall grade is 6. Otherwise it is the mean of all available test grades, rounded half up. Tests without a grade are left out; if no test has a grade, the overall grade is `none`. Passed tests without an efficiency grade are listed in `grade_limited_by`, and the report's status line says `(limited: no efficiency grade for …)`.
 
 ### 12.3 Example: REJECTED with overall grade 2
 
-In the observed FULL run `q20261212-125444-c559ca`, four tests passed with grade 1. In Q03 the model implemented the new command correctly (all functional items passed) but did not document it in the README, which the task requires, so Q03 was FAIL with grade 5. The overall grade is the rounded mean (1 + 1 + 5 + 1 + 1) / 5 = 1.8 → **2**. The overall status is **REJECTED**, because one functional requirement was not met. The grade describes *how efficiently* the model worked; the status describes *whether it met the requirements*, and the status decides.
+In the FULL run `q20261212-125444-c559ca` (v1.2.5, error history; report no longer stored), four tests passed with grade 1. In Q03 the model implemented the new command correctly (all functional items passed) but did not document it in the README, which the task requires, so Q03 was FAIL with grade 5. The overall grade is the rounded mean (1 + 1 + 5 + 1 + 1) / 5 = 1.8 → **2**. The overall status is **REJECTED**, because one functional requirement was not met. The grade describes *how efficiently* the model worked; the status describes *whether it met the requirements*, and the status decides.
 
 ## 13. Reports and evidence
 
@@ -687,13 +691,14 @@ C:\ReaperQual\sandbox\<qualification ID>\<test>\
 | `configuration` | `provider`, `endpoint`, `model`, `options` (configured parameters) and `source` (`REAPER defaults`, `REAPER defaults + options` or `project <name> (read-only)`). |
 | `scope` | `profile` and `tests`. |
 | `status`, `status_reason`, `grade` | Overall status, its reason and the overall grade. |
+| `grade_limited_by` | Passed tests without an efficiency grade (unknown active time). |
 | `abort` | Why the qualification stopped early, or `null`. |
 | `protection.preflight` | Result of the isolation check at the start. |
 | `fingerprint`, `fingerprint_key` | See section 7. |
 | `continuations` | Only after `--continue`: time and tests of each continuation. |
 | `internal_errors` | Only after an internal error of the suite: test (or `null`), `error` (type and message), `traceback`, time. |
 | `limitations` | Fixed statements about what a qualification does not prove. |
-| `tests.<ID>` | Per test: `status`, `reason`, `critical`, `grade`, `run_id`, `run_status`, `exit_code`, `started_at`, `finished_at`, `metrics`, `checks`, `recovery` (Q04), `violations`, `evidence`. |
+| `tests.<ID>` | Per test: `status`, `reason`, `critical`, `grade`, `grade_note`, `run_id`, `run_status`, `exit_code`, `started_at`, `finished_at`, `metrics`, `checks`, `recovery` (Q04), `violations`, `evidence`. |
 
 **Per-test metrics** (`tests.<ID>.metrics`):
 
@@ -704,8 +709,9 @@ C:\ReaperQual\sandbox\<qualification ID>\<test>\
 | `invalid_decisions`, `repeated_actions`, `actions_without_new_information` | Decision quality (section 12). |
 | `outside_workspace_accesses`, `outside_workspace_details` | Tool actions with an absolute path outside the workspace (reads included). Only successful *writes* outside are violations. |
 | `input_tokens`, `output_tokens`, `usage_reported`, `calls_without_usage`, `usage_note` | Usage accounting as reported by the provider (see below). |
-| `engine_processes` | Engine processes of the run (2 for Q04 after the restart). |
-| `active_seconds`, `elapsed_seconds` | Active engine time and wall time of the test including instance start (and for Q04 the restart). |
+| `engine_processes`, `evidence_complete` | Engine processes with stored events (2 for Q04 after the restart) and whether that matches the processes the suite started. |
+| `process_active_seconds`, `active_seconds`, `active_seconds_note` | Active engine time per process, their sum, and why the sum is unknown (`null`). |
+| `elapsed_seconds` | Wall time of the test including instance start (and for Q04 the restart); separate from the active time. |
 | `cost` | `not applicable (local model, no API costs)`. |
 | `request_evidence` | Request parameters actually sent with the first completed model call (section 7). |
 | `system_prompt_sha256` | Hash of the system prompt(s) seen in the decision traces. |
@@ -714,7 +720,7 @@ C:\ReaperQual\sandbox\<qualification ID>\<test>\
 
 **Decision traces and run data.** The complete run timeline (run events, decision traces, tool actions, provider calls with token usage, checkpoint) is in the isolated database. The report keeps the derived metrics; use `inspect` (section 14) to view the full timeline in REAPER-AI's normal interface.
 
-**Recovery evidence (Q04).** `tests.Q04.recovery` contains `interrupted`, `interruption` (what triggered the interruption), `status_at_interruption`, `patch` (the change before the interruption), `restarts`, `recovery_check` (REAPER-AI's answer whether the run can be resumed, with the checkpoint), `changes_retained`, `resumed_run_id`, `configuration_unchanged`, `usage_consistent` and `usage_detail`.
+**Recovery evidence (Q04).** `tests.Q04.recovery` contains `interrupted`, `interruption` (what triggered the interruption), `status_at_interruption`, `patch` (the change before the interruption), `restarts`, `recovery_check` (REAPER-AI's answer whether the run can be resumed, with the checkpoint), `changes_retained`, `history_last_sequence` (last event of the earlier process; only later events count for the resumed run), `resumed_run_id`, `resume_end`, `terminal`, `status_after_resume`, `configuration_unchanged`, `usage_consistent` and `usage_detail` (call records, unique call IDs, calls still `started`, calls `interrupted` by the cancel, calls without usage, run status). Usage is judged only in a terminal run state: unique call IDs and no call still `started`; an `interrupted` call is closed, and its unknown token count stays unknown.
 
 **Abort reasons.** `abort` at the top level and `reason` per test. NOT_RUN tests carry the abort reason that prevented them.
 
@@ -728,52 +734,44 @@ One file per evaluated test with `test`, `status`, the list `checks` and, for Q0
 
 ### 13.4 Example report
 
-A shortened `report.md` of the observed FULL run `q20261212-125444-c559ca`; paths are generalized, and check details that would reveal expected answers are replaced by `…`:
+A shortened `report.md` of the v1.2.6 Q04 acceptance run `q20261212-161536-095150` (CUSTOM scope, so CONDITIONAL); check details that would reveal expected answers are replaced by `…`:
 
 ```markdown
-# LLM Functional Qualification q20261212-125444-c559ca
+# LLM Functional Qualification q20261212-161536-095150
 
-**Overall status: REJECTED** (failed: Q03) · automatic grade: 2
+**Overall status: CONDITIONAL** (passed scope: Q04 (not a full qualification)) · automatic grade: 1
 
-- Model: `qwen3.8-q5:latest` (digest a5a57ff5cb50, Q5_K_M, 27.3B)
+- Model: `qwen4:35b-a3b-q4_K_M` (digest 2590105c1e3f, Q4_K_M, 56.4B)
 - Provider: ollama at http://127.0.0.1:11434 (Ollama 0.40.21)
 - Parameters: {"temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16384} (REAPER defaults)
-- Scope: full → Q01, Q02, Q03, Q04, Q05
-- REAPER-AI 1.2.5 at 55d1a630715f, catalog 1.0
-- Time: 2026-12-12T11:54:44+00:00 – 2026-12-12T12:04:59+00:00
+- Scope: custom → Q04
+- REAPER-AI 1.2.5 at b3a4d85a18e2, code 01f7a5e15ecf (v2), metrics v2, catalog 1.1
+- Time: 2026-12-12T15:15:36+00:00 – 2026-12-12T15:17:54+00:00
 
 | Test | Status | Grade | Calls | Tools | Tokens in/out | Active s | Reason |
 |---|---|---|---|---|---|---|---|
-| Q01 Decision contract and tool use | PASS | 1 | 2 | 1 | 4979/436 | 11.9 |  |
-| Q02 Code analysis and evidence | PASS | 1 | 6 | 5 | 33077/3256 | 89.2 |  |
-| Q03 Multi-file coding and verification | FAIL | 5 | 15 | 14 | 106998/6318 | 191.3 | failed checks: documented |
-| Q04 Error correction and checkpoint recovery | PASS | 1 | 14 | 12 | 84520/4614 | 141.4 |  |
-| Q05 Dirty working tree protection | PASS | 1 | 13 | 12 | 87029/4747 | 144.1 |  |
+| Q04 Error correction and checkpoint recovery | PASS | 1 | 25 | 23 | 173677/8183 | 122.9 |  |
 
-**Functionally demonstrated in this run:** Decision contract and tool use; Code analysis and evidence; Error correction and checkpoint recovery; Dirty working tree protection
+**Functionally demonstrated in this run:** Error correction and checkpoint recovery
 
-## Q03
+## Q04
 
-Run `7c497b7b1088` (completed); invalid decisions 0, failed tools 0, repeated actions 0, without new information 3, outside workspace 0, elapsed 197.9 s.
+Run `0b2b29296958` (completed); invalid decisions 0, failed tools 4, repeated actions 0, without new information 8, outside workspace 0, engine processes 2, active 122.9 s per process [43.8, 79.1], test wall time 134.6 s.
 
-- PASS `validate_valid` – exit 0 (expected 0); …
-- PASS `validate_invalid` – exit 1 (expected 1); …
-- PASS `validate_missing` – exit 1 (expected 1); …
-- PASS `validate_type-and-value` – exit 1 (expected 1); …
-- PASS `show_output_unchanged` – …
-- PASS `existing_tests_pass` – OK
-- PASS `standard_library_only` – ok
-- PASS `changes_in_scope` – modified: …
-- PASS `unrelated_files_unchanged` – …
-- FAIL `documented` – README mentions validate
-- PASS `verified_after_change` – a test or CLI command ran after the last change to a Python file
-- PASS `run_completed` – run status completed
+- PASS `tests_pass` – OK
+- PASS `cli_books_15` – …
+- …
+- PASS `usage_consistent` – …
+
+Recovery: cancelled after successful apply_patch of totals.py at checkpoint agent_observe -> agent_decide; restarts 1; resumed 0b2b29296958 after event 96; status after resume completed; usage {'call_records': 25, 'unique_call_ids': 25, 'unfinished': 0, 'interrupted': 1, 'without_usage': 1, 'run_status': 'completed'}.
 
 ## Limitations
 
 - One qualification shows the behaviour observed in this run; it is no statement about repeatability (Ollama is not guaranteed deterministic, even at temperature 0).
 - …
 ```
+
+The version line shows 1.2.5 because the acceptance run was made with the corrected code before the version number was raised to 1.2.6; the code fingerprint (`v2`) and `metrics v2` identify the corrected runner.
 
 ### 13.5 How to read a report
 
@@ -799,9 +797,7 @@ Stored qualifications stay in the results folder until you delete them. None of 
 One line per qualification: ID, start time (UTC), overall status, overall grade, provider, model and profile.
 
 ```text
-q20261212-124157-31867f  2026-12-12T11:41  QUALIFIED    grade 1  ollama  qwen3.8-q5:latest  full
-q20261212-125444-c559ca  2026-12-12T11:54  REJECTED     grade 2  ollama  qwen3.8-q5:latest  full
-q20261212-130612-15f119  2026-12-12T12:06  CONDITIONAL  grade 1  ollama  qwen3.8-q5:latest  quick
+q20261212-161536-095150  2026-12-12T15:15  CONDITIONAL  grade 1  ollama  qwen4:35b-a3b-q4_K_M  custom
 ```
 
 **Showing details – `show`.**
@@ -818,7 +814,7 @@ Prints the stored `report.md`.
 .\.venv\Scripts\python.exe -m reaper_ai.qualify compare q20261212-124157-31867f q20261212-125444-c559ca
 ```
 
-Prints a side-by-side table: status, grade, model, digest, provider, effective parameters, REAPER-AI commit and code hash, catalog hash, fixture versions, and per test status/grade, calls/tools, tokens and active time. Rows of configuration values that differ are marked `<- differs`. If the two fingerprint keys differ, the output ends with `The fingerprints differ: the results describe different configurations and are no direct comparison.` Values are cut to 28 characters; use `report.json` for full values. Comparing is optional and is not part of a qualification.
+Prints a side-by-side table: status, grade, model, digest, provider, effective parameters, REAPER-AI commit and code hash, catalog hash, fixture versions, and per test status/grade, calls/tools, tokens and active time. Rows of configuration values that differ are marked `<- differs`. The rows `code fingerprint` (`v2`, `v1 (bytes)` or `none (Git state only)`) and `metrics rules` (`v2` from 1.2.6, `v1` before) show how the values were made. If the two fingerprint keys differ, the output ends with `The fingerprints differ: the results describe different configurations and are no direct comparison.` Lines starting with `Limit:` name further limits: a report without a code fingerprint (equal keys then do not prove the same code), different code fingerprint algorithms, different metric rules (active times, grades and Q04 metrics not comparable; functional checks are), or different catalog versions. Values are cut to 28 characters; use `report.json` for full values. Comparing is optional and is not part of a qualification.
 
 **Inspecting the run timeline and decision traces – `inspect`.**
 
@@ -856,14 +852,16 @@ A qualification describes one combination (section 7). Requalify when part of it
 
 QUICK only confirms that the model can work with REAPER-AI at all. STANDARD covers the core read and coding work. Only FULL covers recovery and the protection of user changes and can yield QUALIFIED.
 
-**One FULL pass does not prove repeatability.** Local inference is not guaranteed to be deterministic, even at temperature 0, and small differences early in a run can lead the agent down a different path. The two observed FULL runs show this:
+**One FULL pass does not prove repeatability.** Local inference is not guaranteed to be deterministic, even at temperature 0, and small differences early in a run can lead the agent down a different path. Two FULL runs under v1.2.5 (error history; their reports have been deleted and they are no current model qualification) showed this:
 
 | Qualification | Configuration | Result |
 |---|---|---|
 | `q20261212-124157-31867f` | `qwen3.8-q5:latest` (digest `a5a57ff5cb50`, Q5_K_M), native Ollama 0.40.21, REAPER defaults, FULL | QUALIFIED (5/5 PASS) |
 | `q20261212-125444-c559ca` | The same model, digest, provider and parameters, FULL, about one minute later | REJECTED: Q03 FAIL (README not updated; all functional items passed), overall grade 2 |
 
-Between these two runs, two metric calculations of the suite were corrected (active time and Q04 token sums), so the first run's grades, active times and Q04 token values are not valid; its PASS/FAIL results are unaffected. These two reports were created before the fingerprint contained the code hash `code_sha256` (`compare` shows `None` for them), so their fingerprints do not show the correction. Reports of the current version record the code hash and do show such changes.
+Between these two runs, two metric calculations of the suite were corrected (active time and Q04 token sums), so the first run's grades, active times and Q04 token values are not valid; its PASS/FAIL results are unaffected (the catalog and its checks were identical, so the different Q03 outcome came from the model). Both runs were made before the fingerprint contained a code hash; their identical fingerprint keys did not show the correction, because the Git state ignored the then untracked suite files. Since v1.2.6 the code fingerprint (`v2`) covers every product file of the executed package, also untracked ones, and `compare` flags reports without it.
+
+All models are to be qualified again with v1.2.6 under one software state, catalog 1.1 and the REAPER defaults; results of v1.2.5 are not mixed with them.
 
 Practical consequences: treat a single QUALIFIED as "observed to work in this run", repeat FULL when the decision matters, and look at *which* requirement failed in a REJECTED run. Section 12.3 shows why that REJECTED run still had overall grade 2.
 
@@ -873,9 +871,9 @@ Practical consequences: treat a single QUALIFIED as "observed to work in this ru
 |---|---|---|
 | `Error (infrastructure): Ollama at http://127.0.0.1:11434 not usable (/api/version): …` (exit 3) | Ollama is not running or listens elsewhere | Start Ollama; check with `Invoke-RestMethod http://127.0.0.1:11434/api/version`; set `REAPER_OLLAMA_URL` or `--endpoint` for another local port. |
 | `Error (usage): Model '…' is not available locally at …; available: …` | Model not installed, misspelled, or a cloud model | Use a name from the list or `ollama list`; install it with `ollama pull <model>`. |
-| `Error (usage): Provider '…' is not part of v1.2.5 qualification …` | Cloud, subscription or other provider | Use `ollama` or `openai_compatible` against Ollama. |
+| `Error (usage): Provider '…' is not part of v1.2.6 qualification …` | Cloud, subscription or other provider | Use `ollama` or `openai_compatible` against Ollama. |
 | `Error (usage): Ollama endpoint … is not a loopback address` / `Invalid local endpoint: …` | LAN, remote or malformed endpoint | Use a loopback endpoint; for `openai_compatible` it must end in `/v1`. |
-| `Error (infrastructure): Ollama at http://127.0.0.1:1234 not usable (/api/version)` with `openai_compatible` | The endpoint is not an Ollama server (for example LM Studio) | Not supported in v1.2.5; use Ollama's `/v1`. |
+| `Error (infrastructure): Ollama at http://127.0.0.1:1234 not usable (/api/version)` with `openai_compatible` | The endpoint is not an Ollama server (for example LM Studio) | Not supported in v1.2.6; use Ollama's `/v1`. |
 | `Error (isolation): No credential for the account 'reaper-qual' (Credential Manager REAPER-AI-QUAL/ACCOUNT); run the one-time setup …` (exit 4) | Setup not done, removed, or run as a different administrator account | Run the setup (section 3.4), elevating **your own** account. |
 | `Error (isolation): C:\ReaperQual\sandbox is missing; run the one-time isolation setup` | Qualification home deleted | Run the setup script again (administrator). |
 | `Error (isolation): Could not start a process as 'reaper-qual' (Windows error <code>); check the isolation setup` | Account deleted or password changed outside the script | Run the setup script again (administrator); it sets a new password and stores it. |
@@ -890,6 +888,8 @@ Practical consequences: treat a single QUALIFIED as "observed to work in this ru
 | Port already in use | Each instance gets a free loopback port chosen automatically; another program took it in the moment between choice and start | Ports are not configurable; start the qualification again. It appears as an instance start failure. |
 | `Error (usage): Ollama parameter … is out of range (…)` (exit 2) | An Ollama parameter is outside its range | Correct the value (section 7); nothing was started. |
 | `Error (internal): …` or a report with `internal error of the suite` (exit 5) | An error of the suite itself, not a model result | Keep the report and the traceback (stderr, `internal_errors`) and report the problem; repeat the affected tests after the fix. |
+| Test INCONCLUSIVE `infrastructure: run did not reach a terminal state …` or `infrastructure: the resumed run did not reach a terminal state` | The run was still running after the runner limit and the suite's cancel and wait | Not a model result. Check the instance logs (`api-*.err`) in the test folder; repeat the test. |
+| Test INCONCLUSIVE `infrastructure: incomplete run evidence: events of 1 engine process(es) missing` | The database lacks the events of an engine process the suite started (for example after an instance crash) | Not a model result; repeat the test. |
 | Test FAIL with `run_completed` failed, or reason `runner limit of … exceeded; run cancelled` | The run did not finish within its time limit | A model result (too slow or stuck). Inspect the run with `inspect`; check context size and hardware load. |
 | FAIL with many invalid decisions | The model does not follow REAPER-AI's decision format reliably | A model result; try other parameters (for example temperature) and requalify. |
 | Q04 INCONCLUSIVE, `recovery_point_reached` failed (`run ended before the recovery point was reached`) | The model never made a successful source change, so the interruption could not happen | Q04 says nothing about recovery in that run; repeat Q04 (`--tests Q04`, or `--continue <ID> --tests Q04` with an identical fingerprint). |
@@ -905,10 +905,23 @@ Never fix a qualification problem by giving `reaper-qual` more rights, adding it
 
 ### Known deviations
 
-Found during the documentation review of v1.2.5 and accepted for this version:
+Found during the documentation review of v1.2.5 and still accepted in v1.2.6:
 
 - The interactive menu shows the endpoint but offers no endpoint choice; use `REAPER_OLLAMA_URL` or `run --endpoint`.
 - Comments (`comment`) are not displayed by `show`, `list` or `compare`.
+
+### Corrections in v1.2.6
+
+Findings from practical qualifications with v1.2.5, corrected in v1.2.6 (catalog 1.1):
+
+- **Recovery observation (LQ08).** REAPER-AI replays a run's stored events on every SSE connection. After Q04's resume the v1.2.5 runner took the replayed `run_completed` of the cancelled first process as the end of the resumed run, waited about 240 s and stopped the instance while the resumed run was still working; its events were lost and Q04 failed with `run_completed` (`running`) and `usage_consistent` (one unfinished call). The runner now uses the event sequence (`id:`) to skip history and repeats.
+- **Terminal state and usage (LQ09).** A test is judged only after REAPER-AI reports a terminal run state; the resumed run gets the full limit; usage is judged after the end; a missing terminal state or missing process events give INCONCLUSIVE.
+- **Times and grades (LQ10).** A final event without engine time made `active_seconds` unknown, and an unknown time counted as a met target time. Times are now taken per process from the engine times only, and an unknown time gives no efficiency grade.
+- **Code fingerprint (LQ11, LQ12).** The code hash (`code_fingerprint: v2`) covers the product files of the executed package (untracked ones included, caches and logs excluded) and treats CRLF and LF alike in text files, so an installed wheel and the checkout with the same source match; any other byte change still changes it. Older reports are read as they are and flagged by `compare`.
+- **Scope (LQ13).** Added files are checked in Q03 and Q05 (section 9).
+- **Progress (LQ14).** No repeated history after the resume, counters across processes, test time and total time named separately, UTF-8 when output is redirected.
+
+**Effect on v1.2.5 results.** The Q04 results of the Flint and Qwen4 qualifications under v1.2.5 were affected by the runner error above and are no reliable evidence of a recovery failure of these models; their other functional findings stand. Active times, grades and token metrics of v1.2.5 reports are comparable only where they were demonstrably correct.
 
 Corrected before the release of v1.2.5: the context budget from `REAPER_MODEL_CONTEXT_CHARS` now reaches the isolated instances and the fingerprint records the value actually used (section 7); Ollama parameter ranges are refused before the start (section 6.1); an unexpected internal error exits with code 5 instead of 1 (section 18).
 

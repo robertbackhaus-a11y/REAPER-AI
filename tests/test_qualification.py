@@ -328,7 +328,7 @@ class QualificationTests(unittest.TestCase):
 
             def events(self, run_id, handler, deadline):
                 for event in self.stream:
-                    if handler(event):
+                    if handler(event, None):
                         return "handler"
                 return "ended"
 

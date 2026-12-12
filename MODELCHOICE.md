@@ -459,3 +459,21 @@ error fixed before the second run); its PASS/FAIL results are unaffected.
 show that a single qualification is not a statement about repeatability:
 at temperature 0 the same configuration passed once and failed once on the
 documentation requirement.
+
+**Status of these results (v1.2.6).** The results above and the further
+v1.2.5 qualifications (among them Flint and Qwen4) are error history, not a
+current model qualification; their reports and evidence databases were
+deleted by the user on 12 December 2026. The Q04 results of the Flint and
+Qwen4 qualifications under v1.2.5 were affected by a runner error (the
+resumed run was stopped after about 240 s; ROADMAP.md section 7b) and are
+no reliable evidence of a recovery failure of these models; their other
+functional findings stand. Active times, grades and token values of v1.2.5
+reports are comparable only where demonstrably correct.
+
+**v1.2.6 acceptance run.** One Q04 run (CUSTOM) with
+`qwen4:35b-a3b-q4_K_M` (digest `2590105c1e3f`, Q4_K_M), REAPER defaults,
+catalog 1.1: PASS with real interruption, restart and resume, two engine
+processes and consistent usage. This run verifies the corrected runner; it
+is no model qualification. All models are qualified again after the
+release of v1.2.6 under one software state, catalog 1.1 and the REAPER
+defaults; only those results will be listed here.
