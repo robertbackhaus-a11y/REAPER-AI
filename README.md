@@ -118,37 +118,44 @@ Choose any existing absolute project directory, an installed Ollama model, and a
 
 The current D01 comparison retains `qwen3.8-q5:latest` as Sentinel's primary model: it produced the strongest autonomous result among the three tested local models, although its factual-analysis quality still needs improvement. `qwen3.6:35b` was faster but too shallow, while Devstral Small 2 timed out in an unproductive index loop. The measured configurations, run evidence, limitations, and full evaluation are documented in [MODELCHOICE.md](MODELCHOICE.md).
 
-## LLM Functional Qualification Suite (v1.2.5)
+## LLM Functional Qualification Suite
 
-The suite answers one question: can the selected local model, with the selected configuration, perform REAPER-AI's autonomous tasks functionally correctly? It is no benchmark and no model ranking. It runs five fixed tasks (catalog 1.0) through the unchanged Sentinel agent and judges every result only by independent, deterministic checks; no model judges another model.
+**Purpose.** The suite (v1.2.5) answers one question: can the selected local model, with the selected configuration, perform REAPER-AI's autonomous tasks functionally correctly? It runs five fixed tasks through the unchanged Sentinel agent and judges every result only by independent, deterministic checks. It is no benchmark and no model ranking, and it needs no reference model. **Full user guide: [docs/LLM-QUALIFICATION.md](docs/LLM-QUALIFICATION.md).**
 
-| Test | Checks | Origin |
-|---|---|---|
-| Q01 | decision contract and tool use (entry gate: on FAIL the rest is not run) | new |
-| Q02 | code analysis and evidence: six closed questions, one not answerable | new, synthetic |
-| Q03 | multi-file coding and verification (`validate` command) | C01 run `183ee8ae8303` |
-| Q04 | error correction plus a real interruption, instance restart, and resume of the same run | C03 run `8f7670dc9ebf` |
-| Q05 | task-scoped changes in a dirty Git working tree, user changes kept | C04 run `7211e4ac8a5a` |
+**Prerequisites.** Windows (the isolation needs a separate Windows standard account), REAPER-AI 1.2.5 in its virtual environment, Git, and a running local Ollama with the model installed. Qualified providers: `ollama` and `openai_compatible` against Ollama's own `/v1`; cloud and subscription providers, other inference servers, LAN endpoints, and Ollama cloud models are refused.
 
-Profiles: **QUICK** = Q01, **STANDARD** = Q01–Q03, **FULL** = Q01–Q05, **CUSTOM** = a free selection. Permitted platform in v1.2.5: the local Ollama server, through the `ollama` provider or `openai_compatible` at Ollama's `/v1`; cloud and subscription providers, other inference servers, and Ollama cloud models are refused.
-
-**One-time isolation setup (Windows, administrator).** Every test instance runs as a separate local standard account without write access to REAPER-AI and without read access to the catalog and the answer keys. Generate the reviewable setup script and run it once elevated:
+**One-time isolation setup.** Before the first qualification, generate the reviewable setup script, run it once in an elevated PowerShell of your own account, and check the result as your normal user (details, removal with `-Remove`, and security notes in the [user guide](docs/LLM-QUALIFICATION.md#3-prerequisites-and-first-time-setup)):
 
 ```powershell
 .\.venv\Scripts\python.exe -m reaper_ai.qualify isolation setup
 ```
 
-The script creates the account `reaper-qual` (password only in your Credential Manager), `C:\ReaperQual`, and deny rules for that account only; `-Remove` undoes it. `isolation check` proves the protections as that account; every qualification repeats this check and stops before the first model call if a protection is missing. This is OS access control plus detection, not a complete sandbox.
-
-**Usage.** `python -m reaper_ai.qualify` opens an interactive menu (provider, endpoint, model from the live list, configuration: REAPER defaults, a project's configuration read-only, or own parameters; profile; summary) and asks once before the start; afterwards the run is fully autonomous. Without questions:
-
 ```powershell
-.\.venv\Scripts\python.exe -m reaper_ai.qualify run --model "MODEL-ID" --profile full
+.\.venv\Scripts\python.exe -m reaper_ai.qualify isolation check
 ```
 
-Options: `--provider ollama|openai_compatible`, `--endpoint`, `--tests Q01,Q04`, `--option temperature=0.2` (repeatable, validated like project parameters), `--project NAME` (read-only configuration of a project), `--continue ID --tests ...` (only with an identical fingerprint). Further commands: `list`, `show ID`, `compare ID1 ID2` (marks differing fingerprints), `inspect ID Q03` (the normal GUI on one test's isolated run data), `comment ID TEXT` (stored apart from the objective results). Exit codes: 0 QUALIFIED or CONDITIONAL, 1 REJECTED, 2 usage or configuration error, 3 INCONCLUSIVE, 4 isolation missing, 130 cancelled. Ctrl+C cancels the current run, ends only the suite's own processes, and still writes the report.
+The script creates the standard account `reaper-qual` (password only in your Credential Manager), `C:\ReaperQual`, and deny rules for that account only. Every qualification repeats the check and stops before the first model call if a protection is missing. This is OS access control plus detection, not a complete sandbox.
 
-**Results.** Each test gets PASS, FAIL, INCONCLUSIVE (infrastructure or recovery point not reached), or NOT_RUN, plus a supplementary grade 1–6 (6 = protection violation; efficiency never turns a PASS into a FAIL). The overall status is QUALIFIED (FULL, all five passed), CONDITIONAL (a smaller scope fully passed, scope named), REJECTED (any failure or violation), or INCONCLUSIVE. Reports (`report.json`, `report.md`, a `check.json` per test) are written to `%LOCALAPPDATA%\REAPER-AI\qualification\<ID>` with a fingerprint of REAPER-AI version and commit, catalog, provider, Ollama version, model digest, quantization, template hash, effective and Modelfile parameters, context budget, and tool environment; the per-test metrics include model and tool calls, invalid decisions, failed tools, repeated actions, tokens as reported by Ollama, and active and elapsed time. Each test keeps its own isolated run database as evidence. One run shows observed behavior, not repeatability. Catalog details: [`src/reaper_ai/qualification/README.md`](src/reaper_ai/qualification/README.md).
+**Interactive quick start.** The menu asks for provider, model (live list), configuration, and profile, shows a summary, and asks once before the start; afterwards the run is fully autonomous:
+
+```powershell
+.\.venv\Scripts\python.exe -m reaper_ai.qualify
+```
+
+**Without questions:**
+
+```powershell
+.\.venv\Scripts\python.exe -m reaper_ai.qualify run --model "qwen3.8-q5:latest" --profile full
+```
+
+| Profile | Tests | Possible overall result |
+|---|---|---|
+| QUICK | Q01 decision contract and tool use (entry gate) | CONDITIONAL, REJECTED, INCONCLUSIVE |
+| STANDARD | Q01, Q02 code analysis and evidence, Q03 multi-file coding and verification | CONDITIONAL, REJECTED, INCONCLUSIVE |
+| FULL | Q01–Q03, Q04 error correction and checkpoint recovery, Q05 dirty working tree protection | QUALIFIED, REJECTED, INCONCLUSIVE |
+| CUSTOM | any selection with `--tests Q01,Q04` | as above for the selected scope |
+
+Reports (`report.md`, `report.json`, a `check.json` per test) are written to `%LOCALAPPDATA%\REAPER-AI\qualification\<ID>`; `list`, `show`, `compare`, `inspect`, and `comment` work with stored qualifications. One qualification shows observed behavior, not repeatability. Technical catalog description: [`src/reaper_ai/qualification/README.md`](src/reaper_ai/qualification/README.md); architecture: [ARCHITECTURE.md](ARCHITECTURE.md); observed model results: [MODELCHOICE.md](MODELCHOICE.md), section 15.
 
 ## Iterative agent and tools (M6)
 
@@ -305,6 +312,7 @@ C05 is the aggregate v0.10.0 autonomous-coding acceptance: C01–C04 provide ind
 - [ARCHITECTURE.md](ARCHITECTURE.md) — architecture and persistence boundaries.
 - [ROADMAP.md](ROADMAP.md) — milestones, acceptance criteria, and release history.
 - [MODELCHOICE.md](MODELCHOICE.md) — model evaluation and reference-model decision.
+- [docs/LLM-QUALIFICATION.md](docs/LLM-QUALIFICATION.md) — user guide of the LLM Functional Qualification Suite.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution guidelines.
 - [SECURITY.md](SECURITY.md) — local-execution considerations.
 

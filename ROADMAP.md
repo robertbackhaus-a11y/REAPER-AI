@@ -967,6 +967,8 @@ Result: **accepted with Ollama's OpenAI-compatible API as reference server.** LM
 
 **Known limitations.** Windows only (the isolation needs a Windows standard account). One run shows observed behavior, not repeatability (LQ05 shows one PASS and one FAIL of the same configuration). Ollama input tokens exclude the KV-cache prefix. Only local Ollama is a permitted platform in v1.2.5; cloud and subscription providers are refused.
 
+**User documentation (12 December 2026).** [docs/LLM-QUALIFICATION.md](docs/LLM-QUALIFICATION.md) is the user guide (setup, operation, results, reports, troubleshooting, CLI reference), checked against the implemented CLI. Deviations found during that check, documented and not changed in v1.2.5: `REAPER_MODEL_CONTEXT_CHARS` is not passed to the isolated instances (they always use the engine default of 36,000 characters) while the fingerprint reads it from the runner's environment; the interactive menu shows the endpoint but offers no choice (`run --endpoint` or `REAPER_OLLAMA_URL`); `comment` entries are not shown by `show`, `list`, or `compare`; Ollama parameter ranges are validated only by the instance after the start (Q01 INCONCLUSIVE, `usage`); an unexpected internal error exits with code 1 like REJECTED; the provider `openai_compatible` has not been used in a practical qualification run yet.
+
 ## 8. v1.3.0 — Context & Memory Quality (planned)
 
 **Goal:** Give each model decision the relevant knowledge within a consistent context budget, across tasks and chats.
