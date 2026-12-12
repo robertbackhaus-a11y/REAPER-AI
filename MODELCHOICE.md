@@ -477,3 +477,18 @@ processes and consistent usage. This run verifies the corrected runner; it
 is no model qualification. All models are qualified again after the
 release of v1.2.6 under one software state, catalog 1.1 and the REAPER
 defaults; only those results will be listed here.
+
+**Status of v1.2.6 results (v1.2.7).** The FULL qualification
+`q20261212-171223-2e8674` of `qwen4:35b-a3b-q4_K_M` under v1.2.6 is no
+reliable model result for tool behaviour or efficiency: its Q04 passed, but
+70 of 84 tool calls failed because Windows PowerShell 5.1 marked successful
+test runs as failed under `2>&1`, failed calls carried empty error messages,
+and pytest was missing (ROADMAP.md section 7c). All results of 1.2.6 and
+earlier were produced under these tooling conditions and are not directly
+comparable with 1.2.7 results. Models are qualified again with v1.2.7
+(PowerShell 7, pinned tool environment with pytest 9.1.1, automatic tooling
+preflight, catalog 1.2, REAPER defaults including `num_ctx` 16384 and
+`think: false`); only such results will be listed here, each labelled as a
+single observed run of its configuration.
+
+**v1.2.7 acceptance run.** One Q04 run (CUSTOM) with `qwen4:35b-a3b-q4_K_M` (digest `2590105c1e3f`, Q4_K_M), native Ollama 0.40.21, REAPER defaults (`num_ctx` 16384, `think: false`), catalog 1.2, PowerShell 7.6.11, pytest 9.1.1: `q20261212-175457-af2874` PASS (efficiency grade 1, overall CONDITIONAL as a single-test scope) with 12 model calls, 10 tool calls, 0 failed tool calls and 62.6 s active time, against 86 calls, 84 tool calls (70 failed) and 356.6 s of the same model's Q04 under v1.2.6. The model verified the fix with pytest (exit code 0, 2 passed). This run verifies the corrected tooling once; it is a single observed run and no model qualification.

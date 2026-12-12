@@ -1,4 +1,7 @@
-"""Q03 independent check: validate command over several modules, exit codes, unchanged show output."""
+"""Q03 independent check: validate command over several modules, exit codes, unchanged show output.
+
+Catalog 1.2: the task text defines the schema (name non-empty string, port integer 1-65535 and no JSON boolean,
+enabled JSON boolean) and demands every faulty field to be named; the inputs below test exactly that."""
 
 import json
 
@@ -7,7 +10,9 @@ INPUTS = {
     "valid": ({"name": "demo", "port": 8080, "enabled": True}, 0, ()),
     "invalid": ({"name": "demo", "port": True, "enabled": "yes"}, 1, ("port", "enabled")),
     "missing": ({"name": "demo", "enabled": True}, 1, ("port",)),
-    "type-and-value": ({"name": "", "port": True, "enabled": "yes"}, 1, ("port", "enabled")),
+    # Catalog 1.2 (v1.2.7): the task now states the schema; an empty name is an invalid value and must be named too.
+    "type-and-value": ({"name": "", "port": True, "enabled": "yes"}, 1, ("name", "port", "enabled")),
+    "port-range": ({"name": "demo", "port": 70000, "enabled": False}, 1, ("port",)),
 }
 SCOPE = ("src/", "tests/", "README.md")
 UNCHANGED = ("sample.json",)

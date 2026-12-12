@@ -8,7 +8,9 @@
 
 **Local, single-user AI coding agent.** REAPER-AI turns engineering requests into observable work: it iteratively inspects files, makes changes, runs checks, and reports the evidence actually produced. A model assertion is never treated as proof of success.
 
-> **Version 1.2.6 – Qualification Reliability Fixes (current implementation):** the qualification runner follows Q04's resumed run to its real end instead of stopping at replayed history, judges tests and usage only in a verified terminal run state (otherwise INCONCLUSIVE), records active time per engine process and gives no efficiency grade when it is unknown, uses a line-ending-independent code fingerprint that covers untracked code, checks added files in the Q03/Q05 scope rule (catalog 1.1), and shows progress correctly across the restart. Q04 results of v1.2.5 qualifications are no reliable evidence of a recovery failure; requalify with 1.2.6. See the [user guide](docs/LLM-QUALIFICATION.md#corrections-in-v126).
+> **Version 1.2.7 – Qualification & Tooling Baseline (current implementation):** qualifications run their shell commands in PowerShell 7 (Windows PowerShell 5.1 marked successful programs as failed under `2>&1` and swallowed their output), pass native exit codes through, give every failed shell call a meaningful error (exit code plus the end of stderr/stdout), and terminate timed-out process trees reliably. The test account gets a pinned tool environment (Python, standard library, `unittest`, pytest 9.1.1, Git), installed offline once with `qualify toolenv setup`. An automatic model-free tooling preflight runs before every qualification and stops it as INCONCLUSIVE – tooling/infrastructure on any defect. Catalog 1.2 states Q03's validation rules explicitly; reports show categories and a failure classification per test, the thinking setting actually sent, and a comparability note when the tool environment differs. Results of 1.2.6 and earlier are not directly comparable. See the [user guide](docs/LLM-QUALIFICATION.md#corrections-in-v127).
+>
+> **Version 1.2.6 – Qualification Reliability Fixes:** the qualification runner follows Q04's resumed run to its real end instead of stopping at replayed history, judges tests and usage only in a verified terminal run state (otherwise INCONCLUSIVE), records active time per engine process and gives no efficiency grade when it is unknown, uses a line-ending-independent code fingerprint that covers untracked code, checks added files in the Q03/Q05 scope rule (catalog 1.1), and shows progress correctly across the restart. Q04 results of v1.2.5 qualifications are no reliable evidence of a recovery failure; requalify with 1.2.6. See the [user guide](docs/LLM-QUALIFICATION.md#corrections-in-v126).
 >
 > **Version 1.2.5 – LLM Functional Qualification Suite:** an integrated, isolated, model-neutral functional qualification checks whether a selected local Ollama model with a selected configuration performs REAPER-AI's autonomous tasks correctly (five fixed tasks, independent deterministic checks, reports with fingerprint and history); see [LLM Functional Qualification Suite](#llm-functional-qualification-suite) and the [user guide](docs/LLM-QUALIFICATION.md). Release hardening: the configured planner context budget reaches the isolated instances and matches the fingerprint, invalid Ollama parameters are refused before the start, and an internal suite error has its own exit code (5) instead of REJECTED's.
 >
@@ -126,7 +128,7 @@ The current D01 comparison retains `qwen3.8-q5:latest` as Sentinel's primary mod
 
 **Purpose.** The suite (v1.2.5) answers one question: can the selected local model, with the selected configuration, perform REAPER-AI's autonomous tasks functionally correctly? It runs five fixed tasks through the unchanged Sentinel agent and judges every result only by independent, deterministic checks. It is no benchmark and no model ranking, and it needs no reference model. **Full user guide: [docs/LLM-QUALIFICATION.md](docs/LLM-QUALIFICATION.md).**
 
-**Prerequisites.** Windows (the isolation needs a separate Windows standard account), REAPER-AI 1.2.6 in its virtual environment, Git, and a running local Ollama with the model installed. Qualified providers: `ollama` and `openai_compatible` against Ollama's own `/v1`; cloud and subscription providers, other inference servers, LAN endpoints, and Ollama cloud models are refused.
+**Prerequisites.** Windows (the isolation needs a separate Windows standard account), REAPER-AI 1.2.7 in its virtual environment, PowerShell 7 (regular installation in `C:\Program Files\PowerShell\7`), Git, uv with the pinned tool packages in its local cache (or a folder of wheels), and a running local Ollama with the model installed. Qualified providers: `ollama` and `openai_compatible` against Ollama's own `/v1`; cloud and subscription providers, other inference servers, LAN endpoints, and Ollama cloud models are refused.
 
 **One-time isolation setup.** Before the first qualification, generate the reviewable setup script, run it once in an elevated PowerShell of your own account, and check the result as your normal user (details, removal with `-Remove`, and security notes in the [user guide](docs/LLM-QUALIFICATION.md#3-prerequisites-and-first-time-setup)):
 
@@ -139,6 +141,18 @@ The current D01 comparison retains `qwen3.8-q5:latest` as Sentinel's primary mod
 ```
 
 The script creates the standard account `reaper-qual` (password only in your Credential Manager), `C:\ReaperQual`, and deny rules for that account only. Every qualification repeats the check and stops before the first model call if a protection is missing. This is OS access control plus detection, not a complete sandbox.
+
+**One-time tool environment and preflight (v1.2.7).** Install the pinned tool packages into the test account's tool environment (offline from uv's cache; `--find-links DIR` for a folder of wheels), then run the model-free preflight:
+
+```powershell
+.\.venv\Scripts\python.exe -m reaper_ai.qualify toolenv setup
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m reaper_ai.qualify preflight
+```
+
+The preflight runs as `reaper-qual` through the regular tool dispatcher and proves PowerShell 7, Python, passing and failing `unittest` and pytest runs, that stderr alone does not fail a successful program, that a non-zero exit without output fails, separate Unicode stdout/stderr, Git, the isolation and the timeout. Every qualification repeats it automatically and stops as INCONCLUSIVE – tooling/infrastructure, without a model call, if one item fails.
 
 **Interactive quick start.** The menu asks for provider, model (live list), configuration, and profile, shows a summary, and asks once before the start; afterwards the run is fully autonomous:
 
@@ -161,7 +175,7 @@ The script creates the standard account `reaper-qual` (password only in your Cre
 
 Exit codes of `run`: 0 QUALIFIED/CONDITIONAL, 1 REJECTED (model result only), 2 usage or configuration error (nothing started), 3 INCONCLUSIVE, 4 isolation missing, 5 internal error of the suite, 130 cancelled.
 
-Reports (`report.md`, `report.json`, a `check.json` per test) are written to `%LOCALAPPDATA%\REAPER-AI\qualification\<ID>`; `list`, `show`, `compare`, `inspect`, and `comment` work with stored qualifications. One qualification shows observed behavior, not repeatability. Technical catalog description: [`src/reaper_ai/qualification/README.md`](src/reaper_ai/qualification/README.md); architecture: [ARCHITECTURE.md](ARCHITECTURE.md); observed model results: [MODELCHOICE.md](MODELCHOICE.md), section 15.
+Reports (`report.md`, `report.json`, a `check.json` per test) are written to `%LOCALAPPDATA%\REAPER-AI\qualification\<ID>`; `list`, `show`, `compare`, `inspect`, and `comment` work with stored qualifications. One qualification is a single observed run of one configuration (model and digest, quantization, provider, parameters, thinking setting, context size, REAPER-AI version, catalog, tool environment); it shows observed behavior, not repeatability. Technical catalog description: [`src/reaper_ai/qualification/README.md`](src/reaper_ai/qualification/README.md); architecture: [ARCHITECTURE.md](ARCHITECTURE.md); observed model results: [MODELCHOICE.md](MODELCHOICE.md), section 15.
 
 ## Iterative agent and tools (M6)
 

@@ -88,6 +88,30 @@ def _result(tool: str, *, ok: bool, exit_code: int | None = None,
     }
 
 
+def _tail(text: str, limit: int) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def shell_failure(raw: dict[str, Any], timeout: int) -> str:
+    """A failed shell call always has a meaningful error (v1.2.7): exit code or timeout first, then the end of stderr
+    and of stdout (test runners print their verdict last). Before, the error was stderr alone, so a failure with
+    empty stderr reached the model as an empty message while its stdout was not shown at all."""
+    stdout = raw.get("stdout") if isinstance(raw.get("stdout"), str) else ""
+    stderr = raw.get("stderr") if isinstance(raw.get("stderr"), str) else ""
+    if raw.get("timed_out"):
+        parts = [f"Command timed out after {timeout} seconds and was terminated."]
+    else:
+        parts = [f"Command failed with exit code {raw.get('returncode')}."]
+    if stderr.strip():
+        parts.append("stderr (end): " + _tail(stderr, 700))
+    if stdout.strip():
+        parts.append("stdout (end): " + _tail(stdout, 700))
+    if not stderr.strip() and not stdout.strip():
+        parts.append("The command printed nothing on stdout or stderr.")
+    return "\n".join(parts)
+
+
 def _context(action: dict[str, Any]) -> tuple[str, str]:
     context = action.get("context")
     if not isinstance(context, dict):
@@ -277,7 +301,7 @@ def dispatch_tool(action: ToolAction | dict[str, Any]) -> ToolResult:
             raw = system_tools.run_shell_command(command, cwd=cwd, timeout=timeout)
             return _result(tool_name, ok=bool(raw.get("ok")), exit_code=raw.get("returncode"),
                            stdout=raw.get("stdout", ""), stderr=raw.get("stderr", ""),
-                           error="" if raw.get("ok") else raw.get("stderr", "Shell command failed"),
+                           error="" if raw.get("ok") else shell_failure(raw, timeout),
                            changes=[], started=started)
         else:
             return _result(tool_name, ok=False, error=f"Unsupported tool: {tool_name}", started=started)

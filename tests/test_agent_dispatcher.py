@@ -86,6 +86,37 @@ class AgentDispatcherTests(unittest.TestCase):
         self.assertIn("setup complete", observation["stdout"])
         self.assertIn("test_example ... ok", observation["stderr"])
 
+    def test_shell_exit_codes_stderr_and_failure_messages(self):
+        """v1.2.7 (LQ15/LQ16): the exit code alone decides; a failure without stderr still has a message, and the
+        failed command's own output reaches the next prompt."""
+        from reaper_ai import system_tools
+        if WINDOWS and system_tools.resolve_shell()["family"] != "pwsh":
+            self.skipTest("PowerShell 7 is not installed (Windows PowerShell 5.1 has the proven 2>&1 defect)")
+        py = sys.executable
+        quiet = f"& '{py}' -c \"import sys; sys.exit(3)\"" if WINDOWS else f"'{py}' -c 'import sys; sys.exit(3)'"
+        noisy = (f"& '{py}' -c \"import sys; sys.stderr.write('note\\n'); print('done')\" 2>&1" if WINDOWS
+                 else f"'{py}' -c 'import sys; sys.stderr.write(\"note\\n\"); print(\"done\")' 2>&1")
+        context = {"workspace": str(Path.cwd())}
+        failed = dispatch_tool({"tool": "shell", "args": {"command": quiet, "timeout": 30}, "context": context})
+        self.assertEqual((failed["ok"], failed["exit_code"]), (False, 3))
+        self.assertIn("exit code 3", failed["error"])
+        succeeded = dispatch_tool({"tool": "shell", "args": {"command": noisy, "timeout": 30}, "context": context})
+        self.assertEqual((succeeded["ok"], succeeded["exit_code"]), (True, 0), succeeded)
+        self.assertIn("note", succeeded["stdout"])
+
+        agent = new_agent_state()
+        result = {"tool": "shell", "ok": False, "exit_code": 1, "stdout": "Ran 2 tests\nOK\n", "stderr": "",
+                  "data": {}, "changes": [], "duration_ms": 1,
+                  "error": "Command failed with exit code 1.\nstdout (end): Ran 2 tests\nOK"}
+        observation = {"step": 1, "action": {"tool": "shell", "args": {"command": "x"}}, "result": result}
+        agent["observations"].append(observation)
+        engine._record_progress(agent, observation)
+        prompt = json.loads(engine._agent_prompt({"task": "t", "workspace": str(Path.cwd()), "agent": agent}))
+        seen = prompt["previous_observations"][-1]
+        self.assertEqual(seen["exit_code"], 1)
+        self.assertIn("Ran 2 tests", seen["stdout"])
+        self.assertIn("exit code 1", seen["error"])
+
     def test_final_decision_can_explicitly_reconcile_its_open_proof(self):
         agent = new_agent_state()
         agent["progress"]["open_verifications"] = ["Support the read-only analysis with inspected source."]

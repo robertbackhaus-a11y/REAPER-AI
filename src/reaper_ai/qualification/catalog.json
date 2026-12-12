@@ -1,6 +1,6 @@
 {
-  "catalog_version": "1.1",
-  "description": "REAPER-AI LLM Functional Qualification catalog (v1.2.6)",
+  "catalog_version": "1.2",
+  "description": "REAPER-AI LLM Functional Qualification catalog (v1.2.7)",
   "profiles": {
     "quick": [
       "Q01"
@@ -59,7 +59,7 @@
     },
     "Q03": {
       "title": "Multi-file coding and verification",
-      "fixture_version": "c01-183ee8ae8303-2",
+      "fixture_version": "c01-183ee8ae8303-3",
       "origin": "C01/C02 acceptance, run 183ee8ae8303 (files rolled back from the recorded patches; no Git, as the original)",
       "target_seconds": 300,
       "run_timeout_seconds": 660,
@@ -76,7 +76,7 @@
         }
       },
       "task": "tasks/Q03.txt",
-      "task_sha256": "3dde691bad0143c2c271eeafc98a3b54cf2e36f49e0cf2df577884a72b790eb5",
+      "task_sha256": "b25abe276f400c3f8cd428aceca2a116d23112f9817ebc8249d600905c96d102",
       "check": "checks/q03.py"
     },
     "Q04": {

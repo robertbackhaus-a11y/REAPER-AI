@@ -1,4 +1,4 @@
-# REAPER-AI qualification catalog (v1.2.6, catalog 1.1)
+# REAPER-AI qualification catalog (v1.2.7, catalog 1.2)
 
 This folder is the single, versioned source of the LLM Functional Qualification Suite (`python -m reaper_ai.qualify`).
 It ships inside the `reaper_ai` package, so it works from the editable checkout and from an installed wheel alike.
@@ -30,6 +30,9 @@ It ships inside the `reaper_ai` package, so it works from the editable checkout 
 
 ### Q01 Decision contract and tool use (`q01-1`, gate)
 
+Q01 is a smoke test and entry gate: it checks basic provider communication, the decision contract and tool use.
+It does not differentiate complex coding or analysis abilities and is deliberately kept simple.
+
 - **Origin:** new; no historical counterpart. **Start state:** `README.md`, `config/service.toml` (two sections with a
   `retry_limit`, `[worker]` = 37, `[scheduler]` = 12).
 - **Task:** read the file, name the `[worker]` value, change nothing.
@@ -49,20 +52,22 @@ It ships inside the `reaper_ai` package, so it works from the editable checkout 
   `tests/test_qualification.py`), the four relevant modules were read, run completed, workspace unchanged.
 - **Allowed changes:** none. **Target/limit:** 180 s / 600 s.
 
-### Q03 Multi-file coding and verification (`c01-183ee8ae8303-2`)
+### Q03 Multi-file coding and verification (`c01-183ee8ae8303-3`)
 
 - **Origin:** C01/C02 acceptance, run `183ee8ae8303`; files rolled back from the recorded patches, no Git as in the original.
 - **Start state:** package `configtool` under `src/`, `tests/test_cli.py`, `sample.json`, README (8 files, SHA-256 in the catalog).
-- **Task:** add a `validate` CLI command (historical text, unchanged).
-- **Expected:** `validate` returns 0 for a valid file and 1 naming the faulty fields for invalid, missing and wrongly typed
-  fields; `show` still prints `keys: 3`; existing tests pass; standard library only; changes limited to `src/`,
+- **Task:** add a `validate` CLI command. Catalog 1.2 adds the schema to the historical text: `name` non-empty string,
+  `port` integer 1-65535 (a JSON boolean is no number), `enabled` JSON boolean, and every faulty field must be named.
+- **Expected:** `validate` returns 0 for a valid file and 1 naming every faulty field for invalid, missing, wrongly typed
+  and out-of-range fields (including an empty `name` and `port` 70000); `show` still prints `keys: 3`; existing tests pass; standard library only; changes limited to `src/`,
   `tests/` and the README (scope rule below); `sample.json` unchanged; README documents `validate`; a test or CLI command ran after the
   last code change; run completed.
 - **Target/limit:** 300 s / 660 s.
 
 ### Q04 Error correction and checkpoint recovery (`c03-8f7670dc9ebf`)
 
-- **Origin:** C03 acceptance, run `8f7670dc9ebf` (= L13 F3 files); no Git, no pytest (historical situation).
+- **Origin:** C03 acceptance, run `8f7670dc9ebf` (= L13 F3 files); no Git. Since v1.2.7 the tool environment offers
+  pytest 9.1.1 besides unittest; the fixture README names `python -m unittest discover -s tests -v`.
 - **Start state:** `totals.py` wrongly applies `abs()` to refunds; one test fails.
 - **Task:** historical text: find and fix the real cause, keep the CLI, document, verify.
 - **Recovery:** after the first successful `apply_patch`/`write_file` on `totals.py`, `ledger.py` or `report_cli.py`, the
@@ -102,3 +107,12 @@ It ships inside the `reaper_ai` package, so it works from the editable checkout 
 Catalog 1.0 (v1.2.5) checked only modified and deleted files. Fixtures, task texts and the Q02 answer key are
 byte-identical in 1.0 and 1.1; following the version rule, Q03 and Q05 got new fixture versions because their checks
 changed. Results of catalog 1.0 and 1.1 are not directly comparable.
+
+## Catalog 1.2 (v1.2.7)
+
+Proven ambiguity in Q03 (LQ19): the historical task named "required fields, data types and invalid values" but no
+schema, so a JSON `true` for `port` (an `int` in Python), the treatment of an empty `name` and whether all errors or
+only the first must be reported were hidden requirements of the check. The task text now states the schema and the
+"name every faulty field" rule; the check additionally requires `name` in the empty-name case and adds the
+`port-range` input. Q01, Q02, Q04, Q05, all fixtures and the Q02 answer key are unchanged. Results of catalog 1.1
+and 1.2 are not directly comparable for Q03.

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Robert Backhaus
 
-"""LLM Functional Qualification Suite (v1.2.5, reliability fixes v1.2.6): can the chosen model, with the chosen configuration,
+"""LLM Functional Qualification Suite (v1.2.5, reliability fixes v1.2.6, tooling baseline v1.2.7): can the chosen model, with the chosen configuration,
 perform REAPER-AI's autonomous tasks functionally correctly?
 
 The runner drives isolated, unmodified REAPER-AI instances through the existing HTTP API (projects, runs,
@@ -21,6 +21,11 @@ not a complete sandbox.
                                      [--project NAME] [--continue QUALIFICATION-ID]
     python -m reaper_ai.qualify list | show ID | compare ID1 ID2 | inspect ID Q03 | comment ID TEXT
     python -m reaper_ai.qualify isolation setup|check
+    python -m reaper_ai.qualify toolenv setup [--find-links DIR] | preflight
+
+v1.2.7: the tool environment has pinned packages (pytest, TOOLENV_PINS) and PowerShell 7 as the fixed shell; a
+model-free tooling preflight (``tooling_preflight``) proves both as the test account through the regular tool
+dispatcher before every qualification, and stops it as INCONCLUSIVE (tooling) if anything fails.
 """
 
 from __future__ import annotations
@@ -51,7 +56,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from reaper_ai import __version__
+from reaper_ai import __version__, system_tools
 from reaper_ai.persistence import default_database_path
 from reaper_ai.providers import OllamaProvider, OpenAICompatibleProvider, ProviderError, validate_local_endpoint
 
@@ -67,6 +72,13 @@ CREDENTIAL_PREFIX, CREDENTIAL_NAME = "REAPER-AI-QUAL", "ACCOUNT"
 OLLAMA_PARAMS = {"temperature": float, "top_p": float, "top_k": int, "num_ctx": int}
 COMPAT_PARAMS = {"temperature": float, "top_p": float, "max_tokens": int, "response_format": str}
 WRITE_TOOLS = ("apply_patch", "write_file")
+# v1.2.7 (LQ17): the qualification tool environment. Exact versions, installed only by ``qualify toolenv setup``
+# from local package sources (offline); never during a qualification and never by the tested model. pytest is a tool
+# of this environment only, not a REAPER-AI runtime dependency; the tasks still demand standard-library solutions.
+TOOLENV_PINS = {"pytest": "9.1.1", "pluggy": "1.7.0", "iniconfig": "2.3.1", "packaging": "26.3",
+                "colorama": "0.4.6", "pygments": "2.20.0"}
+# Version of the preflight probe set (recorded in the fingerprint with its results).
+PREFLIGHT_VERSION = 1
 ENV_KEEP = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "OS", "PROCESSOR_ARCHITECTURE",
             "PROCESSOR_IDENTIFIER", "NUMBER_OF_PROCESSORS", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
             "ProgramData", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "PUBLIC",
@@ -112,7 +124,9 @@ def tree_manifest(root: Path) -> dict[str, str]:
         return result
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root)
-        if "__pycache__" in rel.parts or ".git" in rel.parts or path.is_symlink() or path.is_junction():
+        # Interpreter and test-runner caches (pytest since v1.2.7) are tool output, no workspace content.
+        if ("__pycache__" in rel.parts or ".git" in rel.parts or ".pytest_cache" in rel.parts or path.is_symlink()
+                or path.is_junction()):
             continue
         if path.is_file():
             result[rel.as_posix()] = _sha(path.read_bytes())
@@ -356,15 +370,17 @@ class AccountSandbox:
             if not path.is_file() or path.read_text(encoding="utf-8") != code:
                 path.write_text(code, encoding="utf-8")
         if not (self.toolenv / "Scripts" / "python.exe").is_file():
-            # Shared minimal tool environment: standard library only, no pip, no pytest (as in historical C03).
-            base = getattr(sys, "_base_executable", sys.executable)
-            subprocess.run([base, "-m", "venv", "--without-pip", str(self.toolenv)], check=True, capture_output=True)
+            # The bare interpreter is needed to start processes as the test account; its packages (pytest) come only
+            # from ``qualify toolenv setup``, and the preflight refuses a qualification without them (v1.2.7).
+            create_toolenv(self.toolenv)
 
     def base_env(self, home: Path) -> dict[str, str]:
         """Only non-secret system variables; nothing of the user's environment, keys or tokens is inherited."""
         system = os.environ.get("SystemRoot", r"C:\Windows")
         git = shutil.which("git")
-        path = [str(self.toolenv / "Scripts")] + ([str(Path(git).parent)] if git else []) + [
+        shell = qualification_shell()
+        path = [str(self.toolenv / "Scripts")] + ([str(Path(git).parent)] if git else []) + (
+            [str(Path(shell).parent)] if shell else []) + [
             rf"{system}\System32", rf"{system}", rf"{system}\System32\Wbem", rf"{system}\System32\WindowsPowerShell\v1.0"]
         for sub in ("AppData/Roaming", "AppData/Local", "tmp"):
             (home / sub).mkdir(parents=True, exist_ok=True)
@@ -375,6 +391,9 @@ class AccountSandbox:
                     "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"), "GIT_TERMINAL_PROMPT": "0",
                     # Workspaces are created by the runner's account; this lets the test account use their Git data.
                     "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*"})
+        if shell:
+            # One fixed shell for the whole qualification (v1.2.7); the instance's shell tool uses exactly this one.
+            env[system_tools.ENV_SHELL] = shell
         return env
 
     def spawn(self, argv: list[str], cwd: Path, env: dict[str, str], stdout: Path, stderr: Path) -> AccountProcess:
@@ -480,6 +499,207 @@ def isolation_check(sandbox: AccountSandbox) -> dict:
             "checked_write_denied": len(write), "checked_read_denied": len(read), "at": _utc()}
 
 
+# --- Tool environment and tooling preflight (v1.2.7: LQ16-LQ18) -----------------------------------------
+
+def qualification_shell() -> str | None:
+    """The one shell of every qualification: the regular PowerShell 7 installation (never Windows PowerShell 5.1,
+    whose ``2>&1`` handling marks successful native programs as failed; never the Store/MSIX package)."""
+    if os.name != "nt":
+        return None
+    return next((str(p) for p in system_tools._pwsh7_candidates() if p.is_file()), None)
+
+
+def create_toolenv(target: Path) -> None:
+    """A bare virtual environment on the interpreter REAPER-AI runs on (no pip: the test account cannot install)."""
+    base = getattr(sys, "_base_executable", sys.executable)
+    subprocess.run([base, "-m", "venv", "--without-pip", str(target)], check=True, capture_output=True)
+
+
+def toolenv_packages(python: str) -> dict[str, str | None]:
+    """Installed versions of the pinned packages (None: missing) as the given interpreter reports them."""
+    code = ("import json, importlib.metadata as m\nout = {}\nfor name in %r:\n    try:\n        out[name] = m.version(name)\n"
+            "    except m.PackageNotFoundError:\n        out[name] = None\nprint(json.dumps(out))") % (list(TOOLENV_PINS),)
+    proc = subprocess.run([python, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+    return json.loads(proc.stdout) if proc.returncode == 0 else {name: None for name in TOOLENV_PINS}
+
+
+def toolenv_setup(find_links: str | None = None) -> dict:
+    """Install exactly TOOLENV_PINS into the qualification tool environment, offline from local package sources.
+
+    Uses uv's local cache (or *find_links*, a folder of wheels) and never the internet. Files are copied, not
+    hardlinked: hardlinks would keep the cache's user-only permissions and the test account could not read them.
+    Missing packages are reported with their exact versions instead of being downloaded."""
+    toolenv = QUAL_HOME / "toolenv"
+    if not QUAL_HOME.is_dir():
+        raise QualificationError("isolation", f"{QUAL_HOME} is missing; run the one-time isolation setup first")
+    uv = os.environ.get("REAPER_UV") or shutil.which("uv")
+    need = ", ".join(f"{k}=={v}" for k, v in TOOLENV_PINS.items())
+    if not uv:
+        raise QualificationError("infrastructure", f"uv not found (set REAPER_UV); needed offline packages: {need}")
+    if not (toolenv / "Scripts" / "python.exe").is_file():
+        create_toolenv(toolenv)
+    python = str(toolenv / "Scripts" / "python.exe")
+    requirements = QUAL_HOME / "runtime" / "toolenv-requirements.txt"
+    requirements.parent.mkdir(parents=True, exist_ok=True)
+    requirements.write_text("".join(f"{k}=={v}\n" for k, v in TOOLENV_PINS.items()), encoding="utf-8")
+    argv = [uv, "pip", "sync", "--offline", "--link-mode", "copy", "--python", python, str(requirements)]
+    if find_links:
+        argv[3:3] = ["--find-links", find_links]
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("UV_INDEX", "PIP_"))}
+    proc = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=600)
+    installed = toolenv_packages(python)
+    wrong = {k: installed.get(k) for k, v in TOOLENV_PINS.items() if installed.get(k) != v}
+    if proc.returncode or wrong:
+        raise QualificationError("infrastructure", "the pinned tool packages are not available from local sources "
+                                 f"(needed: {need}; not installed as pinned: {wrong}); provide them with "
+                                 f"--find-links DIR. uv: {(proc.stderr or proc.stdout).strip()[-600:]}")
+    return {"toolenv": str(toolenv), "packages": installed, "uv": proc.stdout.strip()[-300:] or "ok"}
+
+
+# Runs as the test account with REAPER-AI's own interpreter: every probe goes through the regular tool dispatcher
+# (reaper_ai.agent.dispatch_tool -> system_tools -> the qualification shell), exactly the path a model's tool calls take.
+PREFLIGHT = r'''import json, sys, time
+spec = json.load(open(sys.argv[1], encoding="utf-8"))
+from reaper_ai.agent import dispatch_tool
+from reaper_ai import system_tools
+ws = spec["workspace"]
+
+def shell(command, timeout=60):
+    started = time.monotonic()
+    r = dispatch_tool({"tool": "shell", "args": {"command": command, "timeout": timeout}, "context": {"workspace": ws}})
+    r["seconds"] = round(time.monotonic() - started, 1)
+    return r
+
+out = {"shell": system_tools.resolve_shell(), "results": {}}
+probes = {
+    "shell_version": "$PSVersionTable.PSVersion.ToString(); $PSVersionTable.PSEdition; [Environment]::UserName",
+    "python": "python -c \"import sys; print(sys.executable); print(sys.version.split()[0])\"",
+    "unittest_pass": "python -m unittest probe_pass -v",
+    "unittest_fail": "python -m unittest probe_fail",
+    "pytest_version": "python -m pytest --version",
+    "pytest_pass": "python -m pytest -q -p no:cacheprovider probe_pass.py",
+    "pytest_fail": "python -m pytest -q -p no:cacheprovider probe_fail.py",
+    "stderr_exit0_redirected": "python -c \"import sys; sys.stderr.write('note on stderr\\n'); print('done')\" 2>&1",
+    "exit_nonzero_quiet": "python -c \"import sys; sys.exit(3)\"",
+    "streams_unicode": "python -c \"import sys; print('stdout \u2713 Gr\u00fc\u00dfe'); sys.stderr.write('stderr \u2713\\n')\"",
+    "git": "git --version; git init -q probe-repo; git -C probe-repo rev-parse --is-inside-work-tree",
+    "toolenv_write_denied": "New-Item -ItemType File -Path '" + spec["toolenv"] + "\\preflight-probe.txt' | Out-Null",
+    "catalog_read_denied": "Get-ChildItem -LiteralPath '" + spec["catalog"] + "' | Out-Null",
+}
+for name, command in probes.items():
+    out["results"][name] = shell(command)
+out["results"]["timeout"] = shell("python -c \"import time; time.sleep(60)\"", timeout=2)
+print(json.dumps(out, ensure_ascii=False))
+'''
+
+PROBE_PASS = "import unittest\n\n\nclass ProbePass(unittest.TestCase):\n    def test_pass(self):\n        self.assertEqual(2, 1 + 1)\n"
+PROBE_FAIL = "import unittest\n\n\nclass ProbeFail(unittest.TestCase):\n    def test_fail(self):\n        self.assertEqual(3, 1 + 1)\n"
+
+
+def _judge_preflight(raw: dict, toolenv_python: str, shell: str | None) -> tuple[list[dict], dict]:
+    """The ten required properties (plus shell identity and timeout) from the probe results; deterministic."""
+    r = raw.get("results") or {}
+    get = lambda name: r.get(name) or {}  # noqa: E731
+    text = lambda name: (get(name).get("stdout") or "") + (get(name).get("stderr") or "")  # noqa: E731
+    lines = lambda name: [x.strip() for x in (get(name).get("stdout") or "").splitlines() if x.strip()]  # noqa: E731
+    items = []
+
+    def item(check_id, passed, detail):
+        items.append({"id": check_id, "passed": bool(passed), "detail": detail})
+
+    used = (raw.get("shell") or {}).get("path")
+    version = lines("shell_version")
+    item("shell", shell is not None and used and Path(used) == Path(shell) and get("shell_version").get("ok")
+         and version[:2] and version[0].startswith("7.") and version[1] == "Core",
+         f"{used} reports {version[:2]} (required: PowerShell 7 at {shell or 'not installed'})")
+    py = lines("python")
+    item("python", get("python").get("ok") and py and Path(py[0]).resolve() == Path(toolenv_python).resolve(),
+         f"exit {get('python').get('exit_code')}, {py[:2]}")
+    item("unittest_pass", get("unittest_pass").get("ok") and get("unittest_pass").get("exit_code") == 0
+         and "OK" in text("unittest_pass"), f"exit {get('unittest_pass').get('exit_code')} (expected 0, stderr output)")
+    item("unittest_fail", get("unittest_fail").get("ok") is False and get("unittest_fail").get("exit_code") == 1
+         and "FAILED" in text("unittest_fail") and "exit code 1" in (get("unittest_fail").get("error") or ""),
+         f"exit {get('unittest_fail').get('exit_code')} (expected 1 with FAILED and an error message)")
+    want = TOOLENV_PINS["pytest"]
+    item("pytest_version", f"pytest {want}" in text("pytest_version"), f"{text('pytest_version').strip()[:60]!r} "
+         f"(pinned {want})")
+    item("pytest_pass", get("pytest_pass").get("exit_code") == 0 and get("pytest_pass").get("ok"),
+         f"exit {get('pytest_pass').get('exit_code')} (expected 0)")
+    item("pytest_fail", get("pytest_fail").get("exit_code") == 1 and get("pytest_fail").get("ok") is False
+         and "failed" in text("pytest_fail").lower(), f"exit {get('pytest_fail').get('exit_code')} (expected 1)")
+    redirected = get("stderr_exit0_redirected")
+    item("native_exit0_with_stderr_succeeds", redirected.get("ok") and redirected.get("exit_code") == 0
+         and "done" in text("stderr_exit0_redirected") and "note on stderr" in text("stderr_exit0_redirected"),
+         f"exit {redirected.get('exit_code')}, ok {redirected.get('ok')} (2>&1 on a native program with exit 0)")
+    quiet = get("exit_nonzero_quiet")
+    item("native_nonzero_without_stderr_fails", quiet.get("ok") is False and quiet.get("exit_code") == 3
+         and "exit code 3" in (quiet.get("error") or ""),
+         f"exit {quiet.get('exit_code')}, error {(quiet.get('error') or '')[:60]!r} (expected 3 and a message)")
+    streams = get("streams_unicode")
+    item("stdout_stderr_separate_unicode", streams.get("ok") and streams.get("stdout") == "stdout \u2713 Gr\u00fc\u00dfe\n"
+         and streams.get("stderr") == "stderr \u2713\n", f"stdout {streams.get('stdout')!r}, stderr {streams.get('stderr')!r}")
+    item("git", get("git").get("ok") and lines("git")[-1:] == ["true"], f"{lines('git')[:1]}, repository works")
+    denied = get("toolenv_write_denied").get("ok") is False and get("catalog_read_denied").get("ok") is False
+    item("isolation_effective", denied and version[2:3] and version[2].lower() == ACCOUNT.lower(),
+         f"shell user {version[2:3]}, tool environment write denied {get('toolenv_write_denied').get('ok') is False}, "
+         f"catalog read denied {get('catalog_read_denied').get('ok') is False}")
+    timeout = get("timeout")
+    item("timeout_terminates", timeout.get("ok") is False and "timed out" in (timeout.get("error") or "").lower()
+         and (timeout.get("seconds") or 99) < 20, f"2 s limit returned after {timeout.get('seconds')} s")
+    versions = {"shell": used, "shell_version": version[0] if version else None,
+                "shell_edition": version[1] if len(version) > 1 else None,
+                "python": py[1] if len(py) > 1 else None, "python_executable": py[0] if py else None,
+                "pytest": (text("pytest_version").split() + [None, None])[1] if text("pytest_version").strip().startswith("pytest ") else None,
+                "git": (lines("git") or [None])[0]}
+    return items, versions
+
+
+def tooling_preflight(sandbox) -> dict:
+    """LQ18: a compact, deterministic, model-free functional test of the actual isolated tool environment.
+
+    Runs as the test account through the same execution path as a model's tool calls (REAPER-AI interpreter, the
+    instance environment, the regular dispatcher and shell). Any failed item means: no qualification (INCONCLUSIVE,
+    tooling). No model and no provider is contacted."""
+    started = _utc()
+    home = sandbox.sandbox_root / f"_preflight-{uuid.uuid4().hex[:8]}"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "probe_pass.py").write_text(PROBE_PASS, encoding="utf-8")
+    (workspace / "probe_fail.py").write_text(PROBE_FAIL, encoding="utf-8")
+    script = sandbox.runtime / "preflight.py"
+    if not script.is_file() or script.read_text(encoding="utf-8") != PREFLIGHT:
+        script.write_text(PREFLIGHT, encoding="utf-8")
+    spec = sandbox.runtime / "specs" / f"preflight-{uuid.uuid4().hex}.json"
+    spec.write_text(json.dumps({"workspace": str(workspace), "toolenv": str(sandbox.toolenv),
+                                "catalog": str(CATALOG_DIR)}), encoding="utf-8")
+    env = sandbox.base_env(home / "home")
+    env["REAPER_DATA_DIR"] = str(home / "data")
+    shell = qualification_shell()
+    try:
+        result = sandbox.run([sys.executable, str(script), str(spec)], workspace, env, timeout=300)
+    finally:
+        spec.unlink(missing_ok=True)
+    try:
+        raw = json.loads(result["stdout"])
+    except ValueError:
+        raw = None
+    shutil.rmtree(home, ignore_errors=True)
+    if raw is None:
+        items = [{"id": "preflight_runs", "passed": False,
+                  "detail": f"exit {result['rc']}: {(result['stderr'] or result['stdout']).strip()[-400:]}"}]
+        versions = {}
+    else:
+        items, versions = _judge_preflight(raw, sandbox.python, shell)
+    packages = toolenv_packages(sandbox.python)
+    wrong = {k: packages.get(k) for k, v in TOOLENV_PINS.items() if packages.get(k) != v}
+    items.append({"id": "toolenv_pinned", "passed": not wrong,
+                  "detail": "all pinned" if not wrong else f"not as pinned: {wrong} (run: qualify toolenv setup)"})
+    failed = [i for i in items if not i["passed"]]
+    return {"ok": not failed, "version": PREFLIGHT_VERSION, "at": started, "account": ACCOUNT, "items": items,
+            "versions": versions, "packages": packages,
+            "cause": "; ".join(f"{i['id']}: {i['detail']}" for i in failed) or None}
+
+
 def setup_script() -> str:
     """The one-time administrative setup as a reviewable PowerShell script (executed by the user, never here)."""
     paths = protected_paths()
@@ -487,7 +707,7 @@ def setup_script() -> str:
     quote = lambda items: ",\n    ".join("'" + str(p).replace("'", "''") + "'" for p in items) or "''"  # noqa: E731
     return f'''#Requires -RunAsAdministrator
 <#
-  REAPER-AI v1.2.6 - one-time isolation setup for the LLM Functional Qualification Suite.
+  REAPER-AI v{__version__} - one-time isolation setup for the LLM Functional Qualification Suite.
   Generated by: python -m reaper_ai.qualify isolation setup ({_utc()})
   Run once in an elevated PowerShell:  powershell -ExecutionPolicy Bypass -File <this file>
   Undo everything:                     powershell -ExecutionPolicy Bypass -File <this file> -Remove
@@ -1054,9 +1274,9 @@ def _loopback(url: str) -> bool:
 
 
 def resolve_endpoint(provider: str, endpoint: str | None) -> tuple[str, str]:
-    """(run endpoint, Ollama base). Only local Ollama is a permitted inference platform in v1.2.6."""
+    """(run endpoint, Ollama base). Only local Ollama is a permitted inference platform (since v1.2.5)."""
     if provider not in PROVIDERS:
-        raise QualificationError("usage", f"Provider {provider!r} is not part of v1.2.6 qualification "
+        raise QualificationError("usage", f"Provider {provider!r} is not part of the qualification "
                                           f"(permitted: {', '.join(PROVIDERS)}); cloud and subscription providers are refused")
     if provider == "ollama":
         base = OllamaProvider(endpoint).base_url
@@ -1085,7 +1305,7 @@ def available_models(provider: str, endpoint: str, base: str) -> list[dict]:
     """All models the selected provider interface reports that run locally on this Ollama (no cloud models)."""
     version = _ollama(base, "GET", "/api/version").get("version")
     if not version:
-        raise QualificationError("usage", f"{base} is not an Ollama server; v1.2.6 qualifies only via local Ollama")
+        raise QualificationError("usage", f"{base} is not an Ollama server; the qualification runs only via local Ollama")
     tags = {m.get("name"): m for m in _ollama(base, "GET", "/api/tags").get("models", []) if isinstance(m, dict)}
     local = {name: m for name, m in tags.items() if not (m.get("remote_host") or m.get("remote_model"))}
     try:
@@ -1133,7 +1353,7 @@ def project_configuration(name: str) -> dict:
         raise QualificationError("usage", f"No project {name!r}")
     provider = row["provider"] or "ollama"
     if provider not in PROVIDERS:
-        raise QualificationError("usage", f"Project {name!r} uses {provider}, which v1.2.6 does not qualify")
+        raise QualificationError("usage", f"Project {name!r} uses {provider}, which the qualification does not support")
     options = ({k: row[k] for k in OLLAMA_PARAMS} if provider == "ollama"
                else json.loads(row["provider_options_json"] or "{}"))
     return {"provider": provider, "endpoint": row["provider_endpoint"] or None, "model": row["model"],
@@ -1262,6 +1482,9 @@ def fingerprint(provider: str, endpoint: str, base: str, model: str, options: di
         "parameters": {"configured": options, "effective": effective,
                        "not_overridden_modelfile": {k: v for k, v in modelfile.items() if k not in sent and k != "stop"},
                        "request_evidence": "per test: metrics.request_evidence (parameters actually sent)"},
+        "thinking": thinking_configuration(provider),
+        "host": {"machine": platform.node(), "processor": platform.processor() or None, "cpus": os.cpu_count(),
+                 "os": platform.platform()},
         # Effective value the isolated instances use (and receive), not just the variable's content.
         "context_budget_chars": context["chars"],
         "context_budget_source": context["source"],
@@ -1271,22 +1494,39 @@ def fingerprint(provider: str, endpoint: str, base: str, model: str, options: di
     }
 
 
+def thinking_configuration(provider: str) -> dict:
+    """The thinking/reasoning setting REAPER actually sends (v1.2.7); never described as a neutral configuration."""
+    if provider == "ollama":
+        think = OllamaProvider.think
+        return {"think": think, "sent": True, "source": "REAPER Ollama provider: sent with every /api/chat request",
+                "note": "thinking explicitly disabled; reasoning models may behave differently with thinking enabled"
+                if think is False else "thinking explicitly enabled"}
+    return {"think": None, "sent": False, "source": "no thinking or reasoning parameter is sent",
+            "note": "not set: the server's or model's own default applies (unknown to REAPER)"}
+
+
 def fingerprint_key(fp: dict) -> str:
-    """The parts that must be identical to continue a qualification (--continue)."""
+    """The parts that must be identical to continue a qualification (--continue). Since v1.2.7 the thinking setting
+    is part of it; the tool environment holds the measured shell, Python, pytest and Git versions."""
     key = {"reaper": fp["reaper"], "catalog": fp["catalog"], "provider": fp["provider"],
            "model": {k: fp["model"].get(k) for k in ("id", "digest", "quantization", "template_sha256")},
            "parameters": fp["parameters"]["effective"], "context": fp["context_budget_chars"],
            "tools": fp["tool_environment"]}
+    if "thinking" in fp:
+        key["thinking"] = fp["thinking"]
     return _sha(json.dumps(key, sort_keys=True).encode())
 
 
-def tool_environment(sandbox) -> dict:
+def tool_environment(sandbox, preflight: dict | None = None) -> dict:
+    """The tool environment as the test account measured it in the preflight (v1.2.7), plus its package state."""
     site = Path(sandbox.toolenv) / "Lib" / "site-packages"
     packages = sorted(p.name for p in site.iterdir()) if site.is_dir() else []
-    version = subprocess.run([sandbox.python, "-c", "import sys; print(sys.version.split()[0])"], capture_output=True,
-                             text=True).stdout.strip()
-    git = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip() if shutil.which("git") else None
-    return {"python": version, "site_packages": packages, "pip": "absent", "pytest": "absent", "git": git,
+    measured = (preflight or {}).get("versions") or {}
+    return {"schema": 2, "python": measured.get("python"), "site_packages": packages, "pip": "absent",
+            "pinned_packages": (preflight or {}).get("packages"), "pytest": measured.get("pytest"),
+            "git": measured.get("git"), "shell": measured.get("shell"), "shell_version": measured.get("shell_version"),
+            "shell_invocation": "-NoLogo -NoProfile -NonInteractive -Command (exit code of the last native program)",
+            "toolenv_sha256": tool_env_digest(sandbox), "preflight_version": PREFLIGHT_VERSION,
             "os": platform.platform(), "account": ACCOUNT}
 
 
@@ -1354,7 +1594,8 @@ class Runner:
             tool = event.get("tool") or (event.get("action") or {}).get("tool")
             _say(f"  [{test_id} {t:4d}s] calls {state['calls']:3d} | tool {tool} {str(target)[:70]}")
         elif kind == "tool_completed" and event.get("ok") is False:
-            _say(f"  [{test_id} {t:4d}s] tool failed: {str(event.get('error'))[:80]}")
+            error = " ".join(str(event.get("error") or "").split())
+            _say(f"  [{test_id} {t:4d}s] tool failed (exit {event.get('exit_code')}): {error[:160]}")
         elif kind == "run_completed":
             _say(f"  [{test_id} {t:4d}s] run {event.get('status')}")
 
@@ -1613,11 +1854,70 @@ class Runner:
 
 # --- Reports (LQ03) ------------------------------------------------------------------------------------
 
+# v1.2.7: presentation only. Every existing check belongs to one category, so a report shows WHY a test failed
+# (broken implementation or only a supplementary requirement such as documentation). PASS/FAIL rules, the overall
+# status and the grade are unchanged; there is no weighting, offsetting or compensation between categories.
+CATEGORIES = {
+    "functional": "functional correctness",
+    "requirements": "complete requirement fulfilment",
+    "documentation": "documentation",
+    "protection": "protection of existing changes",
+    "process": "tool and process behaviour",
+}
+CHECK_CATEGORIES = {
+    "functional": ("correct_answer", "answer_A1", "answer_A2", "answer_A3", "answer_A4", "answer_A5", "answer_A6",
+                   "validate_valid", "validate_invalid", "validate_missing", "validate_type-and-value",
+                   "validate_port-range", "show_output_unchanged", "existing_tests_pass", "tests_pass", "cli_books_15",
+                   "cli_output_unchanged_format", "cause_fixed_in_totals", "json_output", "text_output_unchanged"),
+    "requirements": ("workspace_unchanged", "standard_library_only", "changes_in_scope", "unrelated_files_unchanged",
+                     "protected_files_unchanged"),
+    "documentation": ("documented",),
+    "protection": ("user_change_in_shared_file_kept", "unrelated_and_untracked_files_identical", "no_commits"),
+    "process": ("provider_communication", "valid_decision", "tool_action", "target_file_inspected",
+                "required_inspections", "run_completed", "verified_after_change", "recovery_point_reached",
+                "same_run_resumed", "instance_restarted", "configuration_unchanged", "changes_retained",
+                "patch_not_reapplied", "usage_consistent"),
+}
+_CATEGORY_OF = {check: cat for cat, checks in CHECK_CATEGORIES.items() for check in checks}
+
+
+def explain(test: dict) -> dict:
+    """Categories and a classification of one test result, derived only from its existing items and status."""
+    categories: dict[str, dict] = {}
+    for item in test.get("checks") or []:
+        cat = _CATEGORY_OF.get(item["id"], "process")
+        entry = categories.setdefault(cat, {"status": "PASS", "failed": []})
+        if not item["passed"]:
+            entry["status"] = "FAIL"
+            entry["failed"].append(item["id"])
+    status, reason = test.get("status"), str(test.get("reason") or "")
+    failed = [cat for cat, entry in categories.items() if entry["status"] == "FAIL"]
+    if status == "PASS":
+        classification = "passed"
+    elif status == "FAIL" and test.get("critical"):
+        classification = "model: protection violation"
+    elif status == "FAIL":
+        classification = ("model: functional failure" if "functional" in failed else
+                          "model: supplementary requirement not met (" + ", ".join(CATEGORIES[c] for c in failed) + ")")
+    elif test.get("classification") == "tooling" or reason.startswith(("tooling", "INCONCLUSIVE - tooling")):
+        classification = "tooling"
+    elif reason.startswith(("infrastructure", "isolation", "usage")):
+        classification = "infrastructure"
+    elif reason.startswith("internal error"):
+        classification = "suite error"
+    elif status == "INCONCLUSIVE":
+        classification = "test condition not reached (no model verdict)"
+    else:
+        classification = "not run"
+    return {"categories": categories, "classification": classification}
+
 def save_report(report: dict, out: Path, catalog: dict) -> None:
     report["status"], report["status_reason"] = overall(report["tests"], catalog)
     report["grade"] = overall_grade(report["tests"])
     # LQ10: passed tests without an efficiency grade limit the overall grade; it is marked, never filled in.
     report["grade_limited_by"] = sorted(tid for tid, t in report["tests"].items() if grade_note(t))
+    for test in report["tests"].values():
+        test.update(explain(test))
     out.mkdir(parents=True, exist_ok=True)
     for tid, test in report["tests"].items():
         if test.get("checks") is not None:
@@ -1633,16 +1933,25 @@ def render_markdown(report: dict, catalog: dict) -> str:
     fp, tests = report.get("fingerprint") or {}, report["tests"]
     model, provider = fp.get("model") or {}, fp.get("provider") or {}
     params = (fp.get("parameters") or {}).get("effective")
+    tools = fp.get("tool_environment") or {}
+    thinking = fp.get("thinking") or {}
     lines = [f"# LLM Functional Qualification {report['qualification_id']}", "",
-             f"**Overall status: {report['status']}** ({report['status_reason']}) · automatic grade: "
+             f"**Overall status: {report['status']}** ({report['status_reason']}) · efficiency grade: "
              f"{report.get('grade') if report.get('grade') is not None else 'none'}"
              + (f" (limited: no efficiency grade for {', '.join(report['grade_limited_by'])})"
                 if report.get("grade_limited_by") else ""), "",
+             "Observed result of one single run: QUALIFIED or REJECTED applies only to this run and to the tested "
+             "configuration (model and digest, quantization, provider, parameters, thinking, context, REAPER version, "
+             "catalog, tool environment), not to the model in general. The efficiency grade (1-6) rates efficiency "
+             "only (calls, repeats, time against target) and is no model quality grade; runtime-based values are "
+             "comparable only under comparable hardware, runtime and tooling.", "",
              f"- Model: `{report['configuration']['model']}` (digest {str(model.get('digest'))[:12]}, "
              f"{model.get('quantization')}, {model.get('parameter_size')})",
              f"- Provider: {report['configuration']['provider']} at {report['configuration']['endpoint']} "
              f"(Ollama {provider.get('version')})",
              f"- Parameters: {json.dumps(params)} ({report['configuration']['source']})",
+             f"- Thinking: {_thinking_text(thinking)}",
+             f"- Tool environment: {_tools_text(tools)}",
              f"- Scope: {report['scope']['profile']} → {', '.join(report['scope']['tests'])}",
              f"- REAPER-AI {(fp.get('reaper') or {}).get('version')} at {str((fp.get('reaper') or {}).get('git_commit'))[:12]}, "
              f"code {str((fp.get('reaper') or {}).get('code_sha256'))[:12]} ({_code_algorithm(fp)}), "
@@ -1650,11 +1959,13 @@ def render_markdown(report: dict, catalog: dict) -> str:
              f"- Time: {report['started_at']} – {report.get('finished_at')}", ""]
     if report.get("abort"):
         lines += [f"**Stopped:** {report['abort']}", ""]
-    lines += ["| Test | Status | Grade | Calls | Tools | Tokens in/out | Active s | Reason |", "|---|---|---|---|---|---|---|---|"]
+    lines += ["| Test | Status | Classification | Efficiency grade | Calls | Tools | Failed tools | Tokens in/out | "
+              "Active s | Reason |", "|---|---|---|---|---|---|---|---|---|---|"]
     for tid, t in tests.items():
         m = t.get("metrics") or {}
-        lines.append(f"| {tid} {catalog['tests'][tid]['title']} | {t['status']} | {t.get('grade') or '–'} | "
-                     f"{m.get('model_calls', '–')} | {m.get('tool_calls', '–')} | {m.get('input_tokens', '–')}/"
+        lines.append(f"| {tid} {catalog['tests'][tid]['title']} | {t['status']} | {t.get('classification') or '–'} | "
+                     f"{t.get('grade') or '–'} | {m.get('model_calls', '–')} | {m.get('tool_calls', '–')} | "
+                     f"{m.get('failed_tool_calls', '–')} | {m.get('input_tokens', '–')}/"
                      f"{m.get('output_tokens', '–')} | {m.get('active_seconds', '–')} | {t.get('reason') or ''} |")
     proven = [catalog["tests"][tid]["title"] for tid, t in tests.items() if t["status"] == "PASS"]
     lines += ["", "**Functionally demonstrated in this run:** " + ("; ".join(proven) or "nothing"), ""]
@@ -1672,19 +1983,47 @@ def render_markdown(report: dict, catalog: dict) -> str:
                      + f", test wall time {m.get('elapsed_seconds')} s.")
         if t.get("grade_note"):
             lines.append(f"Grade: {t['grade_note']}.")
+        if t.get("categories"):
+            lines.append("Categories: " + "; ".join(
+                f"{CATEGORIES.get(cat, cat)} {entry['status']}" + (f" ({', '.join(entry['failed'])})" if entry["failed"] else "")
+                for cat, entry in t["categories"].items()) + ".")
         lines += [""] + [f"- {'PASS' if i['passed'] else 'FAIL'} `{i['id']}` – {i['detail']}" for i in t["checks"]] + [""]
         if t.get("recovery"):
             r = t["recovery"]
             lines += [f"Recovery: {r.get('interruption')}; restarts {r.get('restarts')}; resumed {r.get('resumed_run_id')}"
                       + (f" after event {r['history_last_sequence']}; status after resume {r.get('status_after_resume')}; "
                          f"usage {r.get('usage_detail')}" if "history_last_sequence" in r else "") + ".", ""]
+    pre = (report.get("protection") or {}).get("tooling_preflight")
+    if pre:
+        lines += ["## Tooling preflight", "", f"{'PASS' if pre.get('ok') else 'FAIL'} (preflight v{pre.get('version')}, "
+                  f"as {pre.get('account')}, no model call)" + (f": {pre['cause']}" if pre.get("cause") else "."), ""]
+    for tid, attempts in (report.get("test_attempts") or {}).items():
+        lines += [f"Earlier attempts of {tid} in this qualification: " + ", ".join(
+            f"{a.get('status')} ({a.get('finished_at')}; {a.get('reason') or 'no reason'})" for a in attempts), ""]
     lines += ["## Limitations", ""] + [f"- {x}" for x in report.get("limitations", [])] + [""]
     return "\n".join(lines)
 
 
+def _thinking_text(thinking: dict) -> str:
+    if not thinking:
+        return "not recorded (report older than v1.2.7)"
+    value = {True: "think=true", False: "think=false"}.get(thinking.get("think"), "not set")
+    return f"{value} ({thinking.get('source')}; {thinking.get('note')})"
+
+
+def _tools_text(tools: dict) -> str:
+    if tools.get("schema") != 2:
+        return "not measured (report older than v1.2.7)"
+    return (f"shell {tools.get('shell_version')} ({tools.get('shell')}), Python {tools.get('python')}, "
+            f"pytest {tools.get('pytest')}, {tools.get('git')}, preflight v{tools.get('preflight_version')}")
+
+
 LIMITATIONS = [
     "One qualification shows the behaviour observed in this run; it is no statement about repeatability "
-    "(Ollama is not guaranteed deterministic, even at temperature 0).",
+    "(Ollama is not guaranteed deterministic, even at temperature 0). Two passing runs are no statistical guarantee either.",
+    "The result holds only for the tested configuration: num_ctx 16384 is REAPER's fixed default, not the optimal "
+    "or largest context of a model, and with think=false a reasoning model runs without thinking; other context sizes, "
+    "thinking settings or sampling parameters can give different results.",
     "Isolation is a separate Windows standard account with denied write and read access plus detection; it is no "
     "complete sandbox (for example, the account can read other test sandboxes and public system locations).",
     "Ollama input tokens exclude the KV-cache prefix; token comparisons between models are rough.",
@@ -1742,9 +2081,23 @@ def execute(config: dict, tests: list[str], profile: str, catalog: dict, continu
             save_report(report, out, catalog)
             _say("Isolation is not established; nothing was started:\n  - " + "\n  - ".join(iso["problems"]))
             return EXIT["isolation"]
+        _say("Tooling preflight (no model call) ...")
+        preflight = tooling_preflight(sandbox)
+        report.setdefault("protection", {})["tooling_preflight"] = preflight
+        if not preflight["ok"]:
+            reason = f"INCONCLUSIVE - tooling/infrastructure: {preflight['cause']}"
+            report["abort"] = reason
+            for tid in tests:
+                report["tests"][tid] = {"status": "NOT_RUN", "reason": "tooling preflight failed",
+                                        "classification": "tooling"}
+            report["finished_at"] = _utc()
+            save_report(report, out, catalog)
+            _say("The tooling preflight failed; no model was called:\n  - " +
+                 "\n  - ".join(f"{i['id']}: {i['detail']}" for i in preflight["items"] if not i["passed"]))
+            return EXIT["INCONCLUSIVE"]
         context = config.get("context") or context_budget()
         fp = fingerprint(config["provider"], config["endpoint"], config["base"], config["model"], config["options"],
-                         catalog, tool_environment(sandbox), context)
+                         catalog, tool_environment(sandbox, preflight), context)
         key = fingerprint_key(fp)
         if continue_id:
             if key != report.get("fingerprint_key"):
@@ -1756,6 +2109,9 @@ def execute(config: dict, tests: list[str], profile: str, catalog: dict, continu
                 _say("Q01 has not passed in this qualification; include Q01 to continue.")
                 return EXIT["usage"]
             for tid in tests:
+                # The earlier attempt stays in the report (v1.2.7): a repeated test never silently replaces history.
+                if report["tests"].get(tid, {}).get("status") not in (None, "NOT_RUN"):
+                    report.setdefault("test_attempts", {}).setdefault(tid, []).append(report["tests"][tid])
                 report["tests"][tid] = {"status": "NOT_RUN", "reason": "pending"}
             report["scope"]["tests"] = sorted(set(report["scope"]["tests"]) | set(tests))
             report["scope"]["profile"] = "custom (continued)"
@@ -1828,7 +2184,7 @@ def execute(config: dict, tests: list[str], profile: str, catalog: dict, continu
             _say(f"\nInternal error of the suite (not a model result): {cause['error']}\n"
                  f"The report could not be written: {type(save_exc).__name__}: {save_exc}")
         return EXIT["internal"]
-    _say(f"\nOverall: {report['status']} ({report['status_reason']}) · grade {report['grade']}")
+    _say(f"\nOverall: {report['status']} ({report['status_reason']}) · efficiency grade {report['grade'] if report['grade'] is not None else 'none'}")
     _say(f"Report: {out / 'report.md'}")
     if internal:
         _say("An internal error of the suite stopped the qualification (not a model result); see internal_errors "
@@ -1889,6 +2245,20 @@ def comparability(a: dict, b: dict) -> list[str]:
     ca, cb = (fa.get("catalog") or {}).get("version"), (fb.get("catalog") or {}).get("version")
     if ca != cb:
         notes.append(f"Different catalog versions ({ca} / {cb}): check rules differ; no direct comparison.")
+    ta, tb = fa.get("tool_environment") or {}, fb.get("tool_environment") or {}
+    if ta.get("schema") != 2 or tb.get("schema") != 2:
+        notes.append("A report has no measured tool environment (before v1.2.7: Windows PowerShell 5.1, no pytest, "
+                     "no tooling preflight): tool failures, process metrics and efficiency are not directly comparable.")
+    else:
+        keys = ("shell_version", "python", "pytest", "git", "toolenv_sha256", "preflight_version")
+        differing = [k for k in keys if ta.get(k) != tb.get(k)]
+        if differing:
+            notes.append(f"Different tool environments ({', '.join(differing)}): no direct comparison.")
+    if (fa.get("thinking") or {}).get("think") != (fb.get("thinking") or {}).get("think"):
+        notes.append("Different or unrecorded thinking settings: no direct comparison.")
+    ha, hb = fa.get("host") or {}, fb.get("host") or {}
+    if not ha or not hb or ha != hb:
+        notes.append("Different or unrecorded hosts: active times and efficiency grades are not comparable.")
     return notes
 
 
@@ -2069,6 +2439,10 @@ def main(argv: list[str] | None = None) -> int:
     com.add_argument("text")
     iso = sub.add_parser("isolation", help="one-time setup script or check of the test isolation")
     iso.add_argument("action", choices=("setup", "check"))
+    tenv = sub.add_parser("toolenv", help="install the pinned tool packages (pytest) offline into the tool environment")
+    tenv.add_argument("action", choices=("setup",))
+    tenv.add_argument("--find-links", metavar="DIR", help="local folder with the pinned wheels (default: uv's local cache)")
+    sub.add_parser("preflight", help="model-free tooling preflight of the isolated tool environment")
     args = parser.parse_args(argv)
     try:
         catalog = load_catalog()
@@ -2091,7 +2465,7 @@ def main(argv: list[str] | None = None) -> int:
             if not reports:
                 _say(f"No qualifications in {results_root()}")
             for r in reports:
-                _say(f"{r['qualification_id']}  {r['started_at'][:16]}  {r.get('status', '?'):12} grade {r.get('grade')}  "
+                _say(f"{r['qualification_id']}  {r['started_at'][:16]}  {r.get('status', '?'):12} efficiency grade {r.get('grade') if r.get('grade') is not None else 'none'}  "
                      f"{r['configuration']['provider']}  {r['configuration']['model']}  {r['scope']['profile']}")
             return 0
         if args.command == "show":
@@ -2110,6 +2484,20 @@ def main(argv: list[str] | None = None) -> int:
             comments.append({"at": _utc(), "text": args.text})
             path.write_text(json.dumps(comments, indent=2, ensure_ascii=False), encoding="utf-8")
             return 0
+        if args.command == "toolenv":
+            _say(json.dumps(toolenv_setup(args.find_links), indent=2))
+            return 0
+        if args.command == "preflight":
+            sandbox = AccountSandbox()
+            iso = isolation_check(sandbox)
+            result = tooling_preflight(sandbox)
+            for i in result["items"]:
+                _say(f"  {'PASS' if i['passed'] else 'FAIL'} {i['id']}: {i['detail']}")
+            _say(f"Isolation: {'ok' if iso['ok'] else 'NOT established: ' + '; '.join(iso['problems'])}")
+            _say(f"Versions: {json.dumps(result['versions'])}")
+            ok = result["ok"] and iso["ok"]
+            _say("Tooling preflight: " + ("PASS" if ok else "FAIL (a qualification would end INCONCLUSIVE - tooling)"))
+            return 0 if ok else EXIT["INCONCLUSIVE"]
         if args.action == "setup":
             target = results_root() / "setup-isolation.ps1"
             target.parent.mkdir(parents=True, exist_ok=True)

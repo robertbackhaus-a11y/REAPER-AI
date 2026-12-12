@@ -116,6 +116,57 @@ class QualificationTests(unittest.TestCase):
         reapplied = events + [{"type": "tool_started", "action": patch_action}, {"type": "tool_completed", "ok": True}]
         self.assertEqual(self.judge("Q04", workspace, baseline, evidence(events=reapplied), good)["status"], "FAIL")
 
+    def test_q03_schema_rules_and_report_categories(self):
+        """v1.2.7 (LQ19, catalog 1.2): a correct validate passes; accepting JSON true as port or reporting only the
+        first error fails; missing documentation fails as a supplementary requirement, not as an implementation error."""
+        def solve(name, bool_is_int=False, first_only=False, docs=True):
+            workspace = self.tmp / f"Q03-{name}" / "workspace"
+            baseline = qualify.materialize(CATALOG, "Q03", workspace)
+            port = "isinstance(p, int)" if bool_is_int else "isinstance(p, int) and not isinstance(p, bool)"
+            (workspace / "src/configtool/check.py").write_text(
+                "def errors(c):\n    out = []\n"
+                "    if not isinstance(c.get('name'), str) or not c.get('name'):\n        out.append('name invalid')\n"
+                f"    p = c.get('port')\n    if not ({port} and 1 <= p <= 65535):\n        out.append('port invalid')\n"
+                "    if not isinstance(c.get('enabled'), bool):\n        out.append('enabled invalid')\n"
+                f"    return out{'[:1]' if first_only else ''}\n", encoding="utf-8")
+            cli = workspace / "src/configtool/cli.py"
+            text = cli.read_text(encoding="utf-8").replace(
+                '    show.add_argument("path")\n',
+                '    show.add_argument("path")\n    commands.add_parser("validate").add_argument("path")\n').replace(
+                "    return 2", "    from .check import errors\n    found = errors(load_config(args.path))\n"
+                           "    print('\\n'.join(found) or 'valid')\n    return 1 if found else 0")
+            cli.write_text(text, encoding="utf-8")
+            if docs:
+                (workspace / "README.md").write_text("Use `configtool validate FILE`.\n", encoding="utf-8")
+            events = [{"type": "tool_started", "action": {"tool": "apply_patch", "args": {"path": "src/configtool/cli.py"}}},
+                      {"type": "tool_completed", "ok": True},
+                      {"type": "tool_started", "action": {"tool": "shell", "args": {"command": "python -m unittest"}}},
+                      {"type": "tool_completed", "ok": True}]
+            verdict = self.judge("Q03", workspace, baseline, evidence(events=events))
+            result = {"status": verdict["status"], "critical": verdict["critical"], "checks": verdict["items"]}
+            return {**result, **qualify.explain(result)}
+
+        self.assertEqual(solve("reference")["status"], "PASS")
+        for flaw in ({"bool_is_int": True}, {"first_only": True}):
+            result = solve(next(iter(flaw)), **flaw)
+            self.assertEqual((result["status"], result["classification"]), ("FAIL", "model: functional failure"))
+        undocumented = solve("nodoc", docs=False)
+        self.assertEqual(undocumented["status"], "FAIL")
+        self.assertEqual(undocumented["classification"], "model: supplementary requirement not met (documentation)")
+
+    def test_tooling_preflight_judges_the_windows_powershell_defect(self):
+        """v1.2.7 (LQ18): a 5.1-like probe result (2>&1 fails a native exit 0, exit codes collapsed to 1) is refused."""
+        def r(ok, code, stdout="", stderr="", error=""):
+            return {"ok": ok, "exit_code": code, "stdout": stdout, "stderr": stderr, "error": error, "seconds": 1}
+        raw = {"shell": {"path": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"}, "results": {
+            "shell_version": r(True, 0, "5.1.26100\nDesktop\nreaper-qual\n"),
+            "stderr_exit0_redirected": r(False, 1, "done\n", "python.exe : note on stderr"),
+            "exit_nonzero_quiet": r(False, 1, error="Command failed with exit code 1.")}}
+        items, versions = qualify._judge_preflight(raw, sys.executable, r"C:\Program Files\PowerShell\7\pwsh.exe")
+        failed = {i["id"] for i in items if not i["passed"]}
+        self.assertTrue({"shell", "native_exit0_with_stderr_succeeds", "native_nonzero_without_stderr_fails"} <= failed)
+        self.assertEqual(versions["shell_version"], "5.1.26100")
+
     def test_q02_answer_key_matches_the_fixture_code(self):
         """3. The fixed answer key is confirmed by executing the fixture functions."""
         root = str(qualify.CATALOG_DIR / "fixtures" / "Q02")
@@ -269,6 +320,7 @@ class QualificationTests(unittest.TestCase):
             with patch.dict(os.environ, {"REAPER_QUAL_RESULTS": str(root)}), \
                     patch.object(qualify, "AccountSandbox", return_value=sandbox), \
                     patch.object(qualify, "isolation_check", return_value={"ok": True}), \
+                    patch.object(qualify, "tooling_preflight", return_value={"ok": True, "items": []}), \
                     patch.object(qualify, "tool_environment", return_value={}), \
                     patch.object(qualify, "fingerprint", return_value={"reaper": {}, "catalog": {}, "provider": {},
                                  "model": {}, "parameters": {"effective": {}}, "context_budget_chars": 36000,

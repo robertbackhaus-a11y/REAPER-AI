@@ -265,11 +265,16 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(qualify._code_algorithm({"reaper": {"git_commit": "c"}}), "none (Git state only)")
         old = {"fingerprint": {"reaper": {"git_commit": "c"}, "catalog": {"version": "1.0"}}}
         new = {"fingerprint": {"reaper": {"code_sha256": "a", "code_fingerprint": "v2", "metrics_version": 2},
-                               "catalog": {"version": "1.1"}}}
+                               "catalog": {"version": "1.2"}, "thinking": {"think": False}, "host": {"machine": "h"},
+                               "tool_environment": {"schema": 2, "shell_version": "7.6.11", "pytest": "9.1.1"}}}
         notes = " ".join(qualify.comparability(old, new))
-        for expected in ("no code fingerprint", "Different runner metric rules", "Different catalog versions"):
+        for expected in ("no code fingerprint", "Different runner metric rules", "Different catalog versions",
+                         "no measured tool environment", "thinking settings", "hosts"):
             self.assertIn(expected, notes)
         self.assertEqual(qualify.comparability(new, new), [])
+        other_tools = json.loads(json.dumps(new))
+        other_tools["fingerprint"]["tool_environment"]["pytest"] = None
+        self.assertIn("Different tool environments (pytest)", " ".join(qualify.comparability(new, other_tools)))
 
     def test_scope_covers_added_files_and_tolerates_test_artifacts(self):
         """LQ13 (11, 12): added files count like changed ones; small test inputs/outputs are tolerated, new

@@ -345,6 +345,8 @@ class OllamaProvider:
     # Environment variable holding the provider credential; Ollama needs none.
     credential_env: str | None = None
     thinking_source = "message.thinking"
+    # The ``think`` value sent with every chat request (v1.2.7: also recorded in qualification fingerprints).
+    think = False
     # Provider-dependent decision parameters and their defaults (project decision options).
     default_options: dict[str, Any] = {"temperature": 0.0, "top_p": 0.9, "top_k": 40, "num_ctx": 16_384}
     # Value ranges of these parameters (pydantic Field bounds); the API request models and the qualification
@@ -442,7 +444,7 @@ class OllamaProvider:
                         {"role": "system", "content": request.system},
                         {"role": "user", "content": request.user},
                     ],
-                    "format": "json", "stream": False, "think": False,
+                    "format": "json", "stream": False, "think": self.think,
                     "options": self.model_options(request.options),
                 }
                 response = client.post(self.chat_url, json=body)

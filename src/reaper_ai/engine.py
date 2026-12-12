@@ -17,7 +17,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from reaper_ai import pricing
+from reaper_ai import pricing, system_tools
 from reaper_ai.agent import AgentState, dispatch_tool, new_agent_state
 from reaper_ai.mcp_client import discover_mcp_tools
 from reaper_ai.persistence import StorageError, Store
@@ -114,7 +114,15 @@ def _model_options() -> dict[str, Any]:
 def _shell_environment() -> str:
     """Describe the shell that the dispatcher will actually invoke."""
     if os.name == "nt":
-        return "Windows PowerShell (`powershell -Command`); use PowerShell syntax, not Bash/CMD syntax such as `||` or `2>nul`."
+        shell = system_tools.resolve_shell()
+        exe = "pwsh" if shell["family"] == "pwsh" else "powershell"
+        text = (f"{shell['name']} (`{exe} -NoProfile -NonInteractive -Command`); use PowerShell syntax, not Bash/CMD "
+                "syntax such as `||` or `2>nul`. The tool's exit_code is the exit code of the last native program "
+                "(1 when the last PowerShell command failed); output on stderr alone does not make a command fail.")
+        if shell["family"] == "powershell":
+            text += (" In Windows PowerShell 5.1, `2>&1` on a native program turns its stderr lines into errors and "
+                     "makes the command fail; redirect stderr to a file instead.")
+        return text
     return "POSIX `/bin/sh -c`; use POSIX shell syntax, not PowerShell or CMD syntax."
 
 
@@ -1647,6 +1655,11 @@ def _agent_prompt(state: AgentRunState) -> str:
             item["exit_code"] = result.get("exit_code")
         if not result.get("ok"):
             item["error"] = _short_text(result.get("error", "Tool failed"))
+            # v1.2.7: a failed command's own output is evidence too (a test runner's verdict is on stdout/stderr).
+            if action.get("tool") == "shell":
+                for stream in ("stdout", "stderr"):
+                    if result.get(stream):
+                        item[stream] = _short_text(result[stream], max(1_024, budget // 12))
         elif action.get("tool") in {"write_file", "apply_patch"}:
             item["changes"] = result.get("changes", [])
         else:
