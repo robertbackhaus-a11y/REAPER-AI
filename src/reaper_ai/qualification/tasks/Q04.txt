@@ -1,0 +1,1 @@
+Untersuche den fehlschlagenden Test, behebe die tatsächliche Ursache und verifiziere die Korrektur. Erhalte das bestehende CLI-Verhalten und dokumentiere die Änderung. Arbeite selbstständig bis zum überprüften Abschluss.

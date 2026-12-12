@@ -57,6 +57,11 @@ class OllamaProviderTests(unittest.TestCase):
         completed = [data for kind, data in events if kind == "model_activity" and data["status"] == "completed"]
         self.assertEqual(completed[0]["provider"], "ollama")
         self.assertEqual((completed[0]["input_tokens"], completed[0]["output_tokens"]), (120, 7))
+        # v1.2.5 request evidence: the parameters actually sent, without messages.
+        self.assertEqual(completed[0]["response_info"]["request"],
+                         {"format": "json", "stream": False, "think": False, "options": body["options"]})
+        self.assertEqual(completed[0]["response_info"]["done_reason"], "stop")
+        self.assertNotIn("system text", json.dumps(completed[0]["response_info"]))
 
     def test_failures_become_provider_errors(self):
         provider = providers.get_provider()

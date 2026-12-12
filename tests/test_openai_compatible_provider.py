@@ -138,6 +138,7 @@ class ProviderProtocolTests(unittest.TestCase):
             "model": "qwen3.8-q5", "stream": False, "temperature": 0.2, "top_p": 0.9, "max_tokens": 4096,
             "messages": [{"role": "system", "content": "SYS JSON"}, {"role": "user", "content": "CONTEXT"}]})
         self.assertIsNone(self.fake.requests[-1]["authorization"])
+        self.assertEqual(response.info["request"], {"stream": False, "temperature": 0.2, "top_p": 0.9, "max_tokens": 4096})
         # Reported values only; reasoning is a part of the output, never added to it.
         self.assertEqual({k: v for k, v in response.usage().items() if v is not None},
                          {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150, "reasoning_tokens": 12})

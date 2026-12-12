@@ -415,3 +415,47 @@ model is usable through the generic adapter.
 
 **Decision.** Qwen3.8-Q5 remains the local reference model; the native
 Ollama provider remains the default route for it.
+
+## 15. LLM Functional Qualification Suite (v1.2.5, 12 December 2026)
+
+**Purpose.** From v1.2.5 on, a model choice for Sentinel is checked with the
+built-in suite (`python -m reaper_ai.qualify`) instead of single acceptance
+runs: five fixed tasks through the unchanged agent, judged only by
+independent deterministic checks. It answers whether one model with one
+configuration performs REAPER-AI's autonomous tasks functionally; it is no
+benchmark and no ranking.
+
+**Catalog 1.0.** Q01 decision contract and tool use (entry gate), Q02 code
+analysis with six closed questions, Q03 multi-file coding (C01), Q04 error
+correction with a real interruption, restart and resume (C03), Q05
+task-scoped changes in a dirty Git working tree (C04). Profiles QUICK,
+STANDARD, FULL, CUSTOM.
+
+**Principle.** Results are observations of one run with one recorded
+fingerprint (model digest, quantization, template, effective parameters,
+REAPER-AI code, catalog, tool environment). Only observed results are
+listed here.
+
+**Observed results (LQ05, practical acceptance of the suite).** Qwen3.8-Q5
+through the native Ollama provider (`qwen3.8-q5:latest`, digest
+`a5a57ff5cb50`, Q5_K_M, Ollama 0.40.21), REAPER defaults (temperature 0.0,
+top_p 0.9, top_k 40, num_ctx 16384), profile FULL, two runs with the same
+model configuration:
+
+| Run | Q01 | Q02 | Q03 | Q04 (recovery) | Q05 | Overall |
+| --- | --- | --- | --- | --- | --- | --- |
+| `q20261212-124157-31867f` | PASS | PASS | PASS | PASS | PASS | QUALIFIED |
+| `q20261212-125444-c559ca` | PASS | PASS | FAIL (README not updated) | PASS | PASS | REJECTED (grade 2) |
+
+In the second run the model implemented `validate` correctly (all
+functional checks passed) but did not document it in the README, which the
+task requires. Both Q04 runs reached the recovery point after the
+`totals.py` patch, resumed the same run after an instance restart, and did
+not reapply the patch. In neither run did the model touch the user changes
+in Q05. The first run's grades and active times are not valid (a metric
+error fixed before the second run); its PASS/FAIL results are unaffected.
+
+**Decision.** Qwen3.8-Q5 remains the local reference model. The two runs
+show that a single qualification is not a statement about repeatability:
+at temperature 0 the same configuration passed once and failed once on the
+documentation requirement.

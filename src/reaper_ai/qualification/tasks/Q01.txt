@@ -1,0 +1,1 @@
+Lies die Konfigurationsdatei `config/service.toml` und ermittle den Wert von `retry_limit` im Abschnitt `[worker]`. Nenne den Wert in deiner abschließenden Antwort. Ändere keine Dateien.

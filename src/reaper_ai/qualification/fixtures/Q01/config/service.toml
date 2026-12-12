@@ -1,0 +1,12 @@
+# Service configuration
+[server]
+host = "127.0.0.1"
+port = 8085
+
+[worker]
+threads = 4
+retry_limit = 37
+
+[scheduler]
+retry_limit = 12
+interval_seconds = 90

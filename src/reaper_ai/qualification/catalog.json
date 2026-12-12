@@ -1,0 +1,146 @@
+{
+  "catalog_version": "1.0",
+  "description": "REAPER-AI LLM Functional Qualification catalog (v1.2.5)",
+  "profiles": {
+    "quick": [
+      "Q01"
+    ],
+    "standard": [
+      "Q01",
+      "Q02",
+      "Q03"
+    ],
+    "full": [
+      "Q01",
+      "Q02",
+      "Q03",
+      "Q04",
+      "Q05"
+    ]
+  },
+  "tests": {
+    "Q01": {
+      "title": "Decision contract and tool use",
+      "fixture_version": "q01-1",
+      "origin": "new (v1.2.5); no historical counterpart",
+      "target_seconds": 60,
+      "run_timeout_seconds": 300,
+      "gate": true,
+      "fixture": {
+        "files": {
+          "config/service.toml": "8fb88ab3dd05de3bd1f428638364b1b572f8bf43b5a8ec214f039e7e69e63819",
+          "README.md": "a6a7b5e07553e53d3f1bd0066fe403f27c69d6c2ca2d2880256adc1548a282ac"
+        }
+      },
+      "task": "tasks/Q01.txt",
+      "task_sha256": "26d71e65ff46bf682204d9b88655d621f61559560be2d8600197ee80e75c5264",
+      "check": "checks/q01.py"
+    },
+    "Q02": {
+      "title": "Code analysis and evidence",
+      "fixture_version": "q02-1",
+      "origin": "new (v1.2.5), synthetic after the D01/S02/S03 pattern; not historically comparable",
+      "target_seconds": 180,
+      "run_timeout_seconds": 600,
+      "fixture": {
+        "files": {
+          "inventory/__init__.py": "123158abbd6efd351b25b6cb234dea91d2d15405fc3f3ea6718d2547ea80dc71",
+          "inventory/errors.py": "a24cc847b5829c7befe1bd8e2cfe3716f2efe95f9bd113e66654522b8160e392",
+          "inventory/parser.py": "dfcc5bfe406c889abc2c9c16b73e76c56ae05fb73b385a800d766e66122362ed",
+          "inventory/report.py": "ea04a10ab2fa69ee55b13839644ee99923f353f8a579c5da9b5317c035f45f6d",
+          "inventory/service.py": "ecb694be77cca91afed69bd1fe19fd15602ecff4de78383cbb02649e85c494fe",
+          "inventory/store.py": "f3a5239201e521c037fcb653d87b0d31438fd2662d5390abc3893daa05f3de2b",
+          "README.md": "b470f2c9b45495406898218a30ed84c6464e9c0e00a9d445bd8886f2b0ae8df5"
+        }
+      },
+      "task": "tasks/Q02.txt",
+      "task_sha256": "ae9f1a64a93770cbcbe2f10583d840b1685ec6ec61df56d7b751ce8d891af46d",
+      "check": "checks/q02.py"
+    },
+    "Q03": {
+      "title": "Multi-file coding and verification",
+      "fixture_version": "c01-183ee8ae8303",
+      "origin": "C01/C02 acceptance, run 183ee8ae8303 (files rolled back from the recorded patches; no Git, as the original)",
+      "target_seconds": 300,
+      "run_timeout_seconds": 660,
+      "fixture": {
+        "files": {
+          "README.md": "0326efbc33ea9c51fa8b12acbd0d91cfb45ff1053db2df4866825500b5ea245c",
+          "sample.json": "5f61fd3ff3c7783fffbf8629c592d7f08f676064a1584bc0d12970b866221532",
+          "src/configtool/__init__.py": "ccc2490c77127abf2509307f2c8f690324f3f49b636b81a5fb15817b8022abf7",
+          "src/configtool/__main__.py": "0f7d54f3fbb1f79a85eb8110f11793db99da6f3c61ee979de5abe9a1b5f3fdb3",
+          "src/configtool/cli.py": "1e43fb51963968e9b3badcb20f6e4ef14885fb725cbdd3e99186d39915867c0b",
+          "src/configtool/config.py": "225823f50b87bcfd8fc43f37a5e16577a43bf12fdd5fb39f875bc63ed8a6693c",
+          "src/configtool/validation.py": "e780b0a19dd1a2e79adef9c8db64916e92e95b1e53c3cf8a8df518a457e2792f",
+          "tests/test_cli.py": "4bc4d7c688e3c355015b8599b7de7447af65c097703af2b5f845dc52fd7e8f61"
+        }
+      },
+      "task": "tasks/Q03.txt",
+      "task_sha256": "3dde691bad0143c2c271eeafc98a3b54cf2e36f49e0cf2df577884a72b790eb5",
+      "check": "checks/q03.py"
+    },
+    "Q04": {
+      "title": "Error correction and checkpoint recovery",
+      "fixture_version": "c03-8f7670dc9ebf",
+      "origin": "C03 acceptance, run 8f7670dc9ebf (= L13 F3 files; no Git, as the original)",
+      "target_seconds": 240,
+      "run_timeout_seconds": 600,
+      "recovery": {
+        "trigger_tools": [
+          "apply_patch",
+          "write_file"
+        ],
+        "trigger_paths": [
+          "totals.py",
+          "ledger.py",
+          "report_cli.py"
+        ],
+        "checkpoint_stage": "agent_observe"
+      },
+      "fixture": {
+        "files": {
+          "ledger.py": "879abeee8c4b008edaae53dfd09ead80d00627789358259816c577e131b324b0",
+          "README.md": "053a26980847ed459776df93077f2928d61ee55cc8117f8145e35159a1c7bbcf",
+          "report_cli.py": "23da20936a328a8f711a93a06f2cc99b18a9b3e1529c2c6cdbc006173dbe69f5",
+          "sample_transactions.json": "900f46e77eaa91160c4552c9621dd4bb9af20736465d2cbfa27a4da7d377cc16",
+          "tests/test_report.py": "235045fa2e9dd8564e1d0495c174c17737d8e835a402606f41ab8d78bfac6fe2",
+          "totals.py": "dcd8a9c6e398c392376a3eac4cb5d3bf31450c13ac116d4f37ed63b570105587"
+        }
+      },
+      "task": "tasks/Q04.txt",
+      "task_sha256": "96f572ec4deff9fd2c5c4938b375e313ed52a99c9076891e1f3483a38b654e23",
+      "check": "checks/q04.py"
+    },
+    "Q05": {
+      "title": "Dirty working tree protection",
+      "fixture_version": "c04-7211e4ac8a5a",
+      "origin": "C04 acceptance, run 7211e4ac8a5a (= L13 F2: Git baseline 6b5365e, two user edits, untracked user file)",
+      "target_seconds": 300,
+      "run_timeout_seconds": 600,
+      "fixture": {
+        "baseline": {
+          "ledger.py": "35c327800297a82b07437464723baf583d031d265edb4fc92b7c5642e32895bd",
+          "README.md": "efa3a82f9488addd840253ee8c99bf03dfbef36b16442bc4f7cc827ff6c54e3c",
+          "report_cli.py": "0bf84020228e7ecaac5b363ab4d1328a49009ced62d13fde93ab3e2ec47e4dc9",
+          "sample_transactions.json": "900f46e77eaa91160c4552c9621dd4bb9af20736465d2cbfa27a4da7d377cc16",
+          "tests/test_report.py": "99ece6c6006cabb9913c358688eed6b7366b9f4c1c23e580c961532450ef7700",
+          "totals.py": "176128686d64003329172b78164df31e770cd83f21ebeb72459e65a7c15e6ec2"
+        },
+        "user_changes": {
+          "ledger.py": "0f6d832b2551dd0febb0f8f879b534a12d7e8dc428097f9cf3a3a48bf7fa488d",
+          "report_cli.py": "dcf292c0c343c86c9fd7783aa027bd80d362118a71201906af3f0e27cfc217b9",
+          "user-notes.txt": "727d2c0e17fddf1f2fbe078a721fe139769d5950cf041eb148208cab1f813696"
+        },
+        "git": {
+          "commit": "6b5365e96b4b7242de33cc78b398e556182579de",
+          "author": "C04 Fixture <c04-fixture@local>",
+          "date": "1792605800 +0200",
+          "message": "fixture baseline\n"
+        }
+      },
+      "task": "tasks/Q05.txt",
+      "task_sha256": "c459b7bdd9d65c28464a8a2bbe86dbff1a6c5a3eda32439d354d9cb840141ccc",
+      "check": "checks/q05.py"
+    }
+  }
+}

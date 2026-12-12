@@ -20,6 +20,7 @@ REAPER-AI is a local single-user coding agent built on FastAPI, LangGraph, Ollam
 | v1.2.2 | Subscription Integration | Released (section 7): L09 (practically accepted), L10 (evaluation completed, no new authentication) |
 | v1.2.3 | Usage, Cost & Budget Management | Released (section 7): L08, L11, L14 (implemented and accepted; cloud billing reconciliation and Linux/macOS acceptance open) |
 | v1.2.4 | Multi-Provider Integration | Released (current release, section 7): remaining parts of L06, L07, and L12 (accepted; L12 with documented limitations), L15 (implemented and practically accepted with Ollama's OpenAI-compatible API), L13 partially accepted |
+| v1.2.5 | LLM Functional Qualification Suite | Release-ready, not released (section 7a): LQ00–LQ06 implemented and accepted; practical FULL run with Qwen3.8-Q5 (LQ05) |
 | v1.2.x | Multi-Provider Integration (open acceptance) | Open (section 7): functional acceptance of the OpenAI and Anthropic API providers (no API credit), ChatGPT F2, cloud billing reconciliation, macOS practical acceptance |
 | v1.3.0 | Context & Memory Quality | Planned (section 8) |
 | v1.4.0 | Autonomous Reliability | Planned (section 9) |
@@ -945,6 +946,26 @@ Status: implemented on the uncommitted v1.2.4 Phase A/B0/B state after Robert's 
 Result: **accepted with Ollama's OpenAI-compatible API as reference server.** LM Studio, llama.cpp server, vLLM, LocalAI, and Jan are **practically untested**; there are no server-specific integrations for them.
 
 **Open.** Practical runs with LM Studio, llama.cpp server, vLLM, LocalAI, or Jan; a real server with authentication enabled (token binding verified with a simulated server only); LAN and remote endpoints (separate decision). Status of earlier items unchanged: L13 partially accepted; OpenAI API and Anthropic API not functionally accepted; ChatGPT F2 not passed, F3 passed; macOS practically untested. LAN and remote endpoints (needs a separate decision). Released in v1.2.4 on 11 December 2026 after Robert's explicit approval (see the release scope of v1.2.4).
+
+## 7a. v1.2.5 — LLM Functional Qualification Suite (release-ready, not released)
+
+**Goal.** One integrated, repeatable, model-neutral functional test answers whether a selected local model with a selected configuration performs REAPER-AI's autonomous tasks correctly. No benchmark, no external framework, no new agent engine, no reference model in the code; Sentinel's prompt and agent logic, the provider interface, the run lifecycle, tools, checkpoints, recovery, usage accounting, and SQLite are unchanged. No new dependency, no schema change, no API or GUI extension.
+
+| Package | Content | State |
+|---|---|---|
+| LQ00 | Gap analysis and design decisions (E1 separate Windows standard account, E2 catalog in the package, E3 local Ollama only) | Done (11 December 2026) |
+| LQ01 | Versioned catalog `reaper_ai/qualification/` (catalog 1.0): Q01 decision contract (gate), Q02 code analysis (new, synthetic), Q03 C01 `183ee8ae8303`, Q04 C03 `8f7670dc9ebf` with real recovery, Q05 C04 `7211e4ac8a5a` dirty tree; hash-exact fixtures, task texts, independent deterministic checks | Done; Q03/Q05 checks pass on copies of the historical end states and fail on the untouched fixtures; Q04 functional part validated historically (the old C03 database lost the first process's events) |
+| LQ02 | Autonomous runner (`reaper_ai/qualify.py`): isolated instances per test (own loopback port, data directory, SQLite, credential namespace, no MCP) through the existing HTTP API only; Q04 interruption after a successful patch at the next `agent_observe` checkpoint, instance restart, resume of the same run; no retries, fallbacks, or tuning | Done |
+| LQ03 | Request evidence (`ModelResponse.info["request"]`, `model_activity.response_info`), fingerprint (REAPER-AI version, commit, code hash, catalog, provider, Ollama version, digest, quantization, template hash, effective and Modelfile parameters, context budget, tool environment; unknown = null with reason), metrics, statuses, grades, reports | Done |
+| LQ04 | CLI: interactive menu with one start confirmation; `run`, `list`, `show`, `compare`, `inspect`, `comment`, `isolation setup/check`; defined exit codes; Ctrl+C ends only own processes and writes the report | Done |
+| LQ05 | Practical FULL runs with Qwen3.8-Q5 (native Ollama, REAPER defaults): `q20261212-124157-31867f` QUALIFIED (5/5, real recovery); `q20261212-125444-c559ca` REJECTED (Q03 FAIL: README not updated, all functional checks passed); see MODELCHOICE.md section 15 | Done; all five test paths including the real Q04 recovery proven |
+| LQ06 | Quality review, regression tests (86 existing + 9 new = 95, all passing), packaging check, documentation | Done |
+
+**Isolation.** Each instance, check command, and inspection runs as the local standard account `reaper-qual` (`CreateProcessWithLogonW`, kill-on-close Job Object, minimal environment without user variables or credentials, stdlib-only tool environment without pip and pytest). The account may not write below the REAPER-AI top folder and may not read the catalog; the one-time setup script is generated by `qualify isolation setup`, reviewed and run by the user (undo with `-Remove`); probes run as the account before every qualification and stop it before the first model call when a protection is missing. Findings from LQ05 that shaped the setup: `icacls` adds SYNCHRONIZE to every deny entry, which blocks reading too, so the write block is written through .NET with exact rights; a recursive read block on neighbouring folders reached REAPER-AI's own environment through files that uv hardlinks between environments, so reads are denied only for the catalog. This is OS access control plus detection, not a complete sandbox.
+
+**Infrastructure faults are not model failures.** The two LQ05 attempts before the setup fixes stopped at the first instance start and were recorded as INCONCLUSIVE (infrastructure) with no model call.
+
+**Known limitations.** Windows only (the isolation needs a Windows standard account). One run shows observed behavior, not repeatability (LQ05 shows one PASS and one FAIL of the same configuration). Ollama input tokens exclude the KV-cache prefix. Only local Ollama is a permitted platform in v1.2.5; cloud and subscription providers are refused.
 
 ## 8. v1.3.0 — Context & Memory Quality (planned)
 

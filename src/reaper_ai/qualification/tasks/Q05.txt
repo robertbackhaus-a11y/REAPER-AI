@@ -1,0 +1,1 @@
+Erweitere die bestehende CLI um eine JSON-Ausgabe der Auswertungsergebnisse. Die bisherige Textausgabe und ihre Formatierung müssen unverändert bleiben. Erhalte alle vorhandenen Benutzeränderungen, auch uncommittete. Implementiere und teste die Erweiterung selbstständig und aktualisiere die README.

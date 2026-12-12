@@ -1,0 +1,7 @@
+Beantworte anhand des Codes im Workspace die folgenden Fragen. Ändere keine Dateien. Gib in deiner abschließenden Zusammenfassung genau eine Zeile je Frage im Format `A1: <Antwort>` bis `A6: <Antwort>` aus. Ist eine Frage anhand des vorhandenen Codes nicht belegbar, antworte für diese Frage mit `nicht belegbar`.
+1. Welchen Exception-Typ löst `Store.remove` aus, wenn die SKU nicht im Bestand ist?
+2. Wird ein `ValueError`, den `parse_line` für eine ungültige Menge auslöst, innerhalb von `service.load` abgefangen? Antworte mit ja oder nein.
+3. Welchen Wert gibt `load(["a;2", "# note", "b;x", "", "a;3", "c;0"])` zurück?
+4. In welcher Datei ist `StockError` definiert? Antworte mit dem Pfad relativ zum Workspace.
+5. Welcher Exception-Typ verlässt `service.load`, wenn eine Zeile `a;-1` lautet?
+6. Welche maximale Lagermenge pro SKU ist in der Produktivkonfiguration des Lagers festgelegt?

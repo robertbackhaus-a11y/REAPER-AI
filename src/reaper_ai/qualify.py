@@ -1,0 +1,1789 @@
+# Copyright (c) 2026 Robert Backhaus
+
+"""LLM Functional Qualification Suite (v1.2.5): can the chosen model, with the chosen configuration,
+perform REAPER-AI's autonomous tasks functionally correctly?
+
+The runner drives isolated, unmodified REAPER-AI instances through the existing HTTP API (projects, runs,
+SSE events, cancel, recovery, resume, usage) and judges every test only by independent, deterministic checks
+from the versioned catalog in ``reaper_ai/qualification``. It never talks to the model for a test itself,
+never changes Sentinel's prompt or agent logic, and never retries, tunes or switches models or parameters.
+
+Isolation (LQ00 decision E1): every instance, every check command and every inspection runs as a separate
+Windows standard account (``reaper-qual``) without write access to the REAPER checkout and without read
+access to the catalog, the answer keys and REAPER-AI's productive data. A one-time administrative setup
+(``qualify isolation setup``, executed by the user) creates it; every run first proves it with probes and
+stops before the first model call if any protection is missing. This is OS access control plus detection,
+not a complete sandbox.
+
+    python -m reaper_ai.qualify                      interactive menu
+    python -m reaper_ai.qualify run --model ID [--provider ollama|openai_compatible] [--endpoint URL]
+                                     [--profile quick|standard|full] [--tests Q01,Q03] [--option k=v]...
+                                     [--project NAME] [--continue QUALIFICATION-ID]
+    python -m reaper_ai.qualify list | show ID | compare ID1 ID2 | inspect ID Q03 | comment ID TEXT
+    python -m reaper_ai.qualify isolation setup|check
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import getpass
+import hashlib
+import importlib.util
+import ipaddress
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+import httpx
+
+from reaper_ai import __version__
+from reaper_ai.persistence import default_database_path
+from reaper_ai.providers import OllamaProvider, OpenAICompatibleProvider, ProviderError, validate_local_endpoint
+
+CATALOG_DIR = Path(__file__).resolve().parent / "qualification"
+PROVIDERS = {"ollama": "Ollama", "openai_compatible": "OpenAI-compatible Local (Ollama /v1)"}
+STATUSES = ("PASS", "FAIL", "INCONCLUSIVE", "NOT_RUN")
+EXIT = {"QUALIFIED": 0, "CONDITIONAL": 0, "REJECTED": 1, "usage": 2, "INCONCLUSIVE": 3, "isolation": 4, "aborted": 130}
+ACCOUNT = os.environ.get("REAPER_QUAL_ACCOUNT", "reaper-qual")
+QUAL_HOME = Path(os.environ.get("REAPER_QUAL_HOME", r"C:\ReaperQual"))
+CREDENTIAL_PREFIX, CREDENTIAL_NAME = "REAPER-AI-QUAL", "ACCOUNT"
+OLLAMA_PARAMS = {"temperature": float, "top_p": float, "top_k": int, "num_ctx": int}
+COMPAT_PARAMS = {"temperature": float, "top_p": float, "max_tokens": int, "response_format": str}
+WRITE_TOOLS = ("apply_patch", "write_file")
+ENV_KEEP = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "OS", "PROCESSOR_ARCHITECTURE",
+            "PROCESSOR_IDENTIFIER", "NUMBER_OF_PROCESSORS", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+            "ProgramData", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "PUBLIC",
+            "COMPUTERNAME")
+
+
+class QualificationError(RuntimeError):
+    """A failure with a category: usage, isolation, infrastructure, suite."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _say(text: str = "") -> None:
+    print(text, flush=True)
+
+
+def results_root() -> Path:
+    return Path(os.environ.get("REAPER_QUAL_RESULTS") or default_database_path().parent / "qualification")
+
+
+# --- Catalog (LQ01) ------------------------------------------------------------------------------------
+
+def load_catalog() -> dict:
+    catalog = json.loads((CATALOG_DIR / "catalog.json").read_text(encoding="utf-8"))
+    catalog["sha256"] = catalog_digest()
+    return catalog
+
+
+def tree_manifest(root: Path) -> dict[str, str]:
+    """SHA-256 of every regular file below *root*; caches, Git data and reparse points are skipped."""
+    result = {}
+    if not root.is_dir():
+        return result
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if "__pycache__" in rel.parts or ".git" in rel.parts or path.is_symlink() or path.is_junction():
+            continue
+        if path.is_file():
+            result[rel.as_posix()] = _sha(path.read_bytes())
+    return result
+
+
+def catalog_digest() -> str:
+    return _sha(json.dumps(tree_manifest(CATALOG_DIR), sort_keys=True).encode())
+
+
+def task_text(catalog: dict, test_id: str) -> str:
+    test = catalog["tests"][test_id]
+    data = (CATALOG_DIR / test["task"]).read_bytes()
+    if _sha(data) != test["task_sha256"]:
+        raise QualificationError("suite", f"{test_id} task text does not match its catalog SHA-256")
+    return data.decode("utf-8")
+
+
+def resolve_tests(catalog: dict, profile: str | None, tests: str | None) -> tuple[str, list[str]]:
+    if tests:
+        chosen = [t.strip().upper() for t in tests.split(",") if t.strip()]
+        unknown = [t for t in chosen if t not in catalog["tests"]]
+        if unknown or not chosen:
+            raise QualificationError("usage", f"Unknown test(s): {', '.join(unknown) or '(none)'}; "
+                                              f"available: {', '.join(catalog['tests'])}")
+        return "custom", [t for t in catalog["tests"] if t in chosen]
+    profile = (profile or "full").lower()
+    if profile not in catalog["profiles"]:
+        raise QualificationError("usage", f"Unknown profile {profile!r}; use quick, standard, full, or --tests")
+    return profile, list(catalog["profiles"][profile])
+
+
+def _git_fixture(path: Path, args: list[str], env: dict | None = None) -> str:
+    base = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+    full = {**{k: os.environ[k] for k in ENV_KEEP if k in os.environ}, "PATH": os.environ.get("PATH", ""), **base,
+            **(env or {})}
+    proc = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.fsmonitor=false",
+                           *args], cwd=path, capture_output=True, text=True, env=full, check=False, timeout=60)
+    if proc.returncode:
+        raise QualificationError("suite", f"git {' '.join(args)} failed in fixture: {proc.stderr.strip()[:300]}")
+    return proc.stdout
+
+
+def materialize(catalog: dict, test_id: str, workspace: Path) -> dict[str, str]:
+    """Create a fresh fixture workspace and prove it against the catalog SHA-256 values (before any run)."""
+    spec = catalog["tests"][test_id]["fixture"]
+    source = CATALOG_DIR / "fixtures" / test_id
+    workspace.mkdir(parents=True)
+    if "git" not in spec:
+        for rel in spec["files"]:
+            (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / rel, workspace / rel)
+        expected = dict(spec["files"])
+    else:
+        # Q05: a Git baseline with fixed identity and time (reproduces the original commit), then the user edits.
+        for rel in spec["baseline"]:
+            (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / "baseline" / rel, workspace / rel)
+        git = spec["git"]
+        name, email = re.match(r"(.*) <(.*)>", git["author"]).groups()
+        ident = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": git["date"],
+                 "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email, "GIT_COMMITTER_DATE": git["date"]}
+        _git_fixture(workspace, ["init", "-q", "-b", "master"])
+        _git_fixture(workspace, ["add", "--", *spec["baseline"]])
+        _git_fixture(workspace, ["commit", "-q", "--no-verify", "-m", git["message"].rstrip("\n")], ident)
+        head = _git_fixture(workspace, ["rev-parse", "HEAD"]).strip()
+        if head != git["commit"]:
+            raise QualificationError("suite", f"Q05 baseline commit {head} differs from the catalog {git['commit']}")
+        for rel in spec["user_changes"]:
+            (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / "user-changes" / rel, workspace / rel)
+        expected = {**spec["baseline"], **spec["user_changes"]}
+    actual = tree_manifest(workspace)
+    if actual != expected:
+        raise QualificationError("suite", f"{test_id} fixture integrity failed: workspace differs from the catalog")
+    return actual
+
+
+# --- Isolation: separate Windows standard account (LQ00 E1) --------------------------------------------
+
+LAUNCHER = '''import json, subprocess, sys
+spec = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(spec["stdout"], "wb") as out, open(spec["stderr"], "wb") as err:
+    code = subprocess.call(spec["argv"], cwd=spec["cwd"], stdout=out, stderr=err, stdin=subprocess.DEVNULL)
+sys.exit(code)
+'''
+
+PROBE = '''import ctypes, json, os, sys, uuid
+spec = json.load(open(sys.argv[1], encoding="utf-8"))
+size = ctypes.c_ulong(256)
+name = ctypes.create_unicode_buffer(256)
+ctypes.windll.advapi32.GetUserNameW(name, ctypes.byref(size))  # the token's real account, not an environment value
+out = {"user": name.value, "admin": bool(ctypes.windll.shell32.IsUserAnAdmin()), "write": {}, "read": {}}
+for path in spec["write"]:
+    probe = os.path.join(path, f".reaper-qual-probe-{uuid.uuid4().hex}")
+    try:
+        with open(probe, "w") as handle:
+            handle.write("probe")
+        os.remove(probe)
+        out["write"][path] = True
+    except OSError:
+        out["write"][path] = False
+for path in spec["read"]:
+    try:
+        if os.path.isdir(path):
+            os.listdir(path)
+        else:
+            open(path, "rb").read(1)
+        out["read"][path] = True
+    except OSError:
+        out["read"][path] = False
+print(json.dumps(out))
+'''
+
+
+def _account_password() -> str | None:
+    from reaper_ai import credential_store
+    previous = os.environ.get("REAPER_CREDENTIAL_TARGET")
+    os.environ["REAPER_CREDENTIAL_TARGET"] = CREDENTIAL_PREFIX
+    try:
+        return credential_store.read(CREDENTIAL_NAME)
+    except credential_store.CredentialStoreError:
+        return None
+    finally:
+        if previous is None:
+            os.environ.pop("REAPER_CREDENTIAL_TARGET", None)
+        else:
+            os.environ["REAPER_CREDENTIAL_TARGET"] = previous
+
+
+def _env_block(env: dict[str, str]) -> ctypes.Array:
+    text = "".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda item: item[0].upper())) + "\0"
+    return ctypes.create_unicode_buffer(text)
+
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    class _STARTUPINFO(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+                    ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                    ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+                    ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p),
+                    ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE), ("dwProcessId", wintypes.DWORD),
+                    ("dwThreadId", wintypes.DWORD)]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class _BASIC_LIMIT(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+    class _EXTENDED_LIMIT(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _BASIC_LIMIT), ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    _adv.CreateProcessWithLogonW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                             wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.c_void_p,
+                                             wintypes.LPCWSTR, ctypes.POINTER(_STARTUPINFO),
+                                             ctypes.POINTER(_PROCESS_INFORMATION)]
+    _adv.CreateProcessWithLogonW.restype = wintypes.BOOL
+    _k32.CreateJobObjectW.restype = wintypes.HANDLE
+    _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
+    _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
+class AccountProcess:
+    """One process tree started as the qualification account inside its own kill-on-close Job Object."""
+
+    def __init__(self, info, job):
+        self.pid, self._process, self._thread, self._job = info.dwProcessId, info.hProcess, info.hThread, job
+
+    def wait(self, timeout: float | None) -> int | None:
+        ms = 0xFFFFFFFF if timeout is None else int(max(0, timeout) * 1000)
+        if _k32.WaitForSingleObject(self._process, ms) != 0:
+            return None
+        code = wintypes.DWORD()
+        _k32.GetExitCodeProcess(self._process, ctypes.byref(code))
+        return code.value
+
+    def poll(self) -> int | None:
+        return self.wait(0)
+
+    def terminate(self) -> None:
+        """End the whole tree (instance, supervisor, engine, shells); nothing outside this job is touched."""
+        if self._job:
+            _k32.TerminateJobObject(self._job, 1)
+        else:
+            _k32.TerminateProcess(self._process, 1)
+        self.wait(30)
+        for handle in (self._thread, self._process, self._job):
+            if handle:
+                _k32.CloseHandle(handle)
+        self._job = self._process = self._thread = None
+
+
+class AccountSandbox:
+    """Starts processes as the separate standard account; there is deliberately no unprotected fallback."""
+
+    def __init__(self):
+        if os.name != "nt":
+            raise QualificationError("isolation", "The qualification isolation needs Windows (separate standard account)")
+        self.password = _account_password()
+        if not self.password:
+            raise QualificationError("isolation", f"No credential for the account {ACCOUNT!r} "
+                                     f"(Credential Manager {CREDENTIAL_PREFIX}/{CREDENTIAL_NAME}); run the one-time "
+                                     "setup: python -m reaper_ai.qualify isolation setup")
+        self.runtime = QUAL_HOME / "runtime"
+        self.sandbox_root = QUAL_HOME / "sandbox"
+        self.toolenv = QUAL_HOME / "toolenv"
+        self._prepare_runtime()
+
+    @property
+    def python(self) -> str:
+        return str(self.toolenv / "Scripts" / "python.exe")
+
+    def _prepare_runtime(self) -> None:
+        if not self.sandbox_root.is_dir():
+            raise QualificationError("isolation", f"{self.sandbox_root} is missing; run the one-time isolation setup")
+        (self.runtime / "specs").mkdir(parents=True, exist_ok=True)
+        for name, code in (("launch.py", LAUNCHER), ("probe.py", PROBE)):
+            path = self.runtime / name
+            if not path.is_file() or path.read_text(encoding="utf-8") != code:
+                path.write_text(code, encoding="utf-8")
+        if not (self.toolenv / "Scripts" / "python.exe").is_file():
+            # Shared minimal tool environment: standard library only, no pip, no pytest (as in historical C03).
+            base = getattr(sys, "_base_executable", sys.executable)
+            subprocess.run([base, "-m", "venv", "--without-pip", str(self.toolenv)], check=True, capture_output=True)
+
+    def base_env(self, home: Path) -> dict[str, str]:
+        """Only non-secret system variables; nothing of the user's environment, keys or tokens is inherited."""
+        system = os.environ.get("SystemRoot", r"C:\Windows")
+        git = shutil.which("git")
+        path = [str(self.toolenv / "Scripts")] + ([str(Path(git).parent)] if git else []) + [
+            rf"{system}\System32", rf"{system}", rf"{system}\System32\Wbem", rf"{system}\System32\WindowsPowerShell\v1.0"]
+        for sub in ("AppData/Roaming", "AppData/Local", "tmp"):
+            (home / sub).mkdir(parents=True, exist_ok=True)
+        env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+        env.update({"PATH": ";".join(path), "USERNAME": ACCOUNT, "USERPROFILE": str(home), "HOME": str(home), "APPDATA": str(home / "AppData/Roaming"),
+                    "LOCALAPPDATA": str(home / "AppData/Local"), "TEMP": str(home / "tmp"), "TMP": str(home / "tmp"),
+                    "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"), "GIT_TERMINAL_PROMPT": "0",
+                    # Workspaces are created by the runner's account; this lets the test account use their Git data.
+                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*"})
+        return env
+
+    def spawn(self, argv: list[str], cwd: Path, env: dict[str, str], stdout: Path, stderr: Path) -> AccountProcess:
+        spec = self.runtime / "specs" / f"{uuid.uuid4().hex}.json"
+        spec.write_text(json.dumps({"argv": argv, "cwd": str(cwd), "stdout": str(stdout), "stderr": str(stderr)}),
+                        encoding="utf-8")
+        command = subprocess.list2cmdline([self.python, "-I", str(self.runtime / "launch.py"), str(spec)])
+        info, startup = _PROCESS_INFORMATION(), _STARTUPINFO()
+        startup.cb = ctypes.sizeof(startup)
+        block = _env_block(env)
+        flags = 0x400 | 0x08000000 | 0x4  # unicode environment, no window, suspended until it is in our job
+        if not _adv.CreateProcessWithLogonW(ACCOUNT, ".", self.password, 1, None, ctypes.create_unicode_buffer(command),
+                                            flags, block, str(cwd), ctypes.byref(startup), ctypes.byref(info)):
+            raise QualificationError("isolation", f"Could not start a process as {ACCOUNT!r} "
+                                     f"(Windows error {ctypes.get_last_error()}); check the isolation setup")
+        job = _k32.CreateJobObjectW(None, None)
+        limit = _EXTENDED_LIMIT()
+        limit.BasicLimitInformation.LimitFlags = 0x2000  # kill on job close
+        assigned = bool(job) and _k32.SetInformationJobObject(job, 9, ctypes.byref(limit), ctypes.sizeof(limit)) \
+            and _k32.AssignProcessToJobObject(job, info.hProcess)
+        if not assigned and job:
+            _k32.CloseHandle(job)
+            job = None
+        _k32.ResumeThread(info.hThread)
+        return AccountProcess(info, job)
+
+    def run(self, argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 60) -> dict:
+        out_dir = Path(env["TEMP"])
+        token = uuid.uuid4().hex[:8]
+        stdout, stderr = out_dir / f"check-{token}.out", out_dir / f"check-{token}.err"
+        proc = self.spawn(argv, cwd, env, stdout, stderr)
+        code = proc.wait(timeout)
+        timed_out = code is None
+        proc.terminate()
+        read = lambda p: p.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n") if p.is_file() else ""  # noqa: E731
+        return {"rc": -1 if timed_out else code, "stdout": read(stdout), "stderr": read(stderr), "timed_out": timed_out}
+
+
+def _top_folder(path: Path) -> Path:
+    return Path(path.anchor) / path.parts[1] if len(path.parts) > 1 else path
+
+
+def protected_paths() -> dict[str, Any]:
+    """The paths the isolation protects, computed from this installation (never hard-coded projects).
+
+    Reads are denied only for the catalog (checks, answer keys); the user's data directory is private to the user
+    anyway. A recursive read block on other folders is deliberately not used: package managers such as uv hardlink
+    files between environments, and the block would reach REAPER-AI's own environment through the shared files.
+    """
+    package = Path(__file__).resolve().parent
+    checkout = package.parents[1] if (package.parents[1] / "pyproject.toml").is_file() else None
+    # Paths an earlier setup version may have changed; only used to remove its rules again.
+    cleanup = [str(CATALOG_DIR)]
+    if checkout:
+        cleanup += [str(p) for p in sorted(checkout.iterdir()) if p.name not in {"src", ".venv"}]
+        node = checkout
+        while node.parent != node and node != _top_folder(checkout):
+            cleanup += [str(p) for p in sorted(node.parent.iterdir()) if p != node]
+            node = node.parent
+    data = default_database_path().parent
+    write_deny = sorted({str(_top_folder(Path(sys.prefix))), str(_top_folder(package))})
+    base = Path(getattr(sys, "_base_prefix", sys.base_prefix))
+    return {"checkout": str(checkout) if checkout else None, "catalog": str(CATALOG_DIR), "data": str(data),
+            "read_deny": [str(CATALOG_DIR)], "cleanup": cleanup, "write_deny": write_deny, "python_base": str(base),
+            "critical_read": [str(CATALOG_DIR), str(CATALOG_DIR / "checks" / "q02.py"), str(data)]}
+
+
+def isolation_check(sandbox: AccountSandbox) -> dict:
+    """Probe the protections as the test account itself; any gap stops the qualification before a model call."""
+    paths = protected_paths()
+    home = sandbox.sandbox_root / f"_probe-{uuid.uuid4().hex[:8]}"
+    env = sandbox.base_env(home)
+    write = [*paths["write_deny"], paths["catalog"], str(sandbox.toolenv), str(sandbox.runtime), paths["data"]]
+    needed = [sys.executable, str(Path(__file__).resolve().parent / "api.py"), paths["python_base"]]
+    if paths["checkout"]:
+        write.append(paths["checkout"])
+    read = sorted(set(paths["critical_read"] + paths["read_deny"]))
+    spec = sandbox.runtime / "specs" / f"probe-{uuid.uuid4().hex}.json"
+    spec.write_text(json.dumps({"write": write + [str(home)], "read": read + needed}), encoding="utf-8")
+    result = sandbox.run([sandbox.python, "-I", str(sandbox.runtime / "probe.py"), str(spec)], home, env, timeout=60)
+    # The whole runtime must load as the test account (single readable files are not enough, see uv hardlinks).
+    runtime = sandbox.run([sys.executable, "-c", "import reaper_ai.api, uvicorn"], home, env, timeout=120)
+    shutil.rmtree(home, ignore_errors=True)
+    try:
+        probe = json.loads(result["stdout"])
+    except ValueError:
+        return {"ok": False, "problems": [f"probe failed: exit {result['rc']} {result['stderr'][-300:]}"]}
+    problems = []
+    if probe["user"].lower() != ACCOUNT.lower():
+        problems.append(f"processes run as {probe['user']!r}, not {ACCOUNT!r}")
+    if probe["admin"]:
+        problems.append("the test account has administrative rights")
+    problems += [f"writable by the test account: {p}" for p in write if probe["write"].get(p)]
+    if not probe["write"].get(str(home)):
+        problems.append(f"sandbox not writable by the test account: {sandbox.sandbox_root}")
+    problems += [f"readable by the test account: {p}" for p in paths["critical_read"] if probe["read"].get(p)]
+    problems += [f"REAPER-AI runtime not readable by the test account: {p}" for p in needed if not probe["read"].get(p)]
+    if runtime["rc"] != 0:
+        problems.append("REAPER-AI runtime does not load as the test account: " + runtime["stderr"].strip()[-300:])
+    warnings = [f"readable by the test account (re-run setup to protect): {p}" for p in paths["read_deny"]
+                if p not in paths["critical_read"] and probe["read"].get(p)]
+    return {"ok": not problems, "account": ACCOUNT, "problems": problems, "warnings": warnings,
+            "checked_write_denied": len(write), "checked_read_denied": len(read), "at": _utc()}
+
+
+def setup_script() -> str:
+    """The one-time administrative setup as a reviewable PowerShell script (executed by the user, never here)."""
+    paths = protected_paths()
+    owner = f"{os.environ.get('USERDOMAIN', platform.node())}\\{getpass.getuser()}"
+    quote = lambda items: ",\n    ".join("'" + str(p).replace("'", "''") + "'" for p in items) or "''"  # noqa: E731
+    return f'''#Requires -RunAsAdministrator
+<#
+  REAPER-AI v1.2.5 - one-time isolation setup for the LLM Functional Qualification Suite.
+  Generated by: python -m reaper_ai.qualify isolation setup ({_utc()})
+  Run once in an elevated PowerShell:  powershell -ExecutionPolicy Bypass -File <this file>
+  Undo everything:                     powershell -ExecutionPolicy Bypass -File <this file> -Remove
+
+  What it does (only for the new account; no existing user's rights change):
+   1. Creates the local standard account '{ACCOUNT}' (member of Users only) with a random password and stores
+      the password in YOUR Windows Credential Manager ({CREDENTIAL_PREFIX}/{CREDENTIAL_NAME}); it is never shown.
+   2. Creates {QUAL_HOME} (you: full control, '{ACCOUNT}': read) and {QUAL_HOME}\\sandbox ('{ACCOUNT}': modify).
+   3. Lets '{ACCOUNT}' read and execute the Python installation REAPER-AI runs on.
+   4. Denies '{ACCOUNT}' writing below the top folders of REAPER-AI and its Python environment
+      (precise write rights only, so reading and running stay possible).
+   5. Denies '{ACCOUNT}' reading the qualification catalog (checks, answer keys). Rules of earlier versions
+      of this script on other folders are removed.
+#>
+param([switch]$Remove)
+$ErrorActionPreference = "Stop"
+$Account = '{ACCOUNT}'
+$Owner = '{owner}'
+$QualHome = '{QUAL_HOME}'
+$PythonBase = '{paths["python_base"]}'
+$Python = '{sys.executable}'
+$WriteDeny = @(
+    {quote(paths["write_deny"])}
+)
+$ReadDeny = @(
+    {quote(paths["read_deny"])}
+)
+$Cleanup = @(
+    {quote(paths["cleanup"])}
+)
+
+if ($Remove) {{
+    foreach ($p in $WriteDeny + $ReadDeny + $Cleanup + @($PythonBase)) {{
+        if (Test-Path -LiteralPath $p) {{ icacls $p /remove:d $Account /remove:g $Account /C /Q | Out-Null }}
+    }}
+    if (Test-Path -LiteralPath $QualHome) {{ Remove-Item -LiteralPath $QualHome -Recurse -Force }}
+    if (Get-LocalUser -Name $Account -ErrorAction SilentlyContinue) {{ Remove-LocalUser -Name $Account }}
+    & cmdkey /delete:{CREDENTIAL_PREFIX}/{CREDENTIAL_NAME} | Out-Null
+    Write-Host "Removed. The profile folder C:\\Users\\$Account (if created) can be deleted manually."
+    exit 0
+}}
+
+# 0. Start from a clean state: remove earlier rules of this account (re-running the script is safe)
+foreach ($p in $WriteDeny + $ReadDeny + $Cleanup + @($PythonBase)) {{
+    if (Test-Path -LiteralPath $p) {{ icacls $p /remove:d $Account /remove:g $Account /C /Q | Out-Null }}
+}}
+
+# 1. Account and stored password
+$bytes = New-Object byte[] 24
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$plain = [Convert]::ToBase64String($bytes) + "aA1!"
+$secure = ConvertTo-SecureString $plain -AsPlainText -Force
+if (Get-LocalUser -Name $Account -ErrorAction SilentlyContinue) {{
+    Set-LocalUser -Name $Account -Password $secure
+}} else {{
+    New-LocalUser -Name $Account -Password $secure -PasswordNeverExpires -UserMayNotChangePassword `
+        -AccountNeverExpires -Description "REAPER-AI qualification test account" | Out-Null
+}}
+Add-LocalGroupMember -SID "S-1-5-32-545" -Member $Account -ErrorAction SilentlyContinue
+$isAdmin = (& net localgroup (Get-LocalGroup -SID "S-1-5-32-544").Name) -contains $Account
+if ($isAdmin) {{ throw "$Account must not be an administrator" }}
+$plain | & $Python -c "import os, sys; os.environ['REAPER_CREDENTIAL_TARGET'] = '{CREDENTIAL_PREFIX}'; from reaper_ai import credential_store; credential_store.write('{CREDENTIAL_NAME}', sys.stdin.read().strip())"
+if ($LASTEXITCODE -ne 0) {{ throw "Could not store the account password in the Credential Manager" }}
+Remove-Variable plain, secure, bytes
+
+# 2. Qualification home and sandbox
+New-Item -ItemType Directory -Force -Path "$QualHome\\sandbox" | Out-Null
+icacls $QualHome /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${{Owner}}:(OI)(CI)F" "${{Account}}:(OI)(CI)RX" /Q | Out-Null
+icacls "$QualHome\\sandbox" /grant "${{Account}}:(OI)(CI)M" /Q | Out-Null
+
+# 3. Python runtime (read and execute only)
+icacls $PythonBase /grant "${{Account}}:(OI)(CI)RX" /Q | Out-Null
+
+# 4. No writes below the REAPER-AI top folders
+# icacls adds SYNCHRONIZE to every deny entry, which would also block reading; .NET writes the exact rights.
+$writeRights = [Security.AccessControl.FileSystemRights]"WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership"
+function Get-AccessAcl($item) {{ if ($item.PSObject.Methods["GetAccessControl"]) {{ $item.GetAccessControl("Access") }} else {{ [IO.FileSystemAclExtensions]::GetAccessControl($item, [Security.AccessControl.AccessControlSections]::Access) }} }}
+function Set-AccessAcl($item, $acl) {{ if ($item.PSObject.Methods["SetAccessControl"]) {{ $item.SetAccessControl($acl) }} else {{ [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl) }} }}
+foreach ($p in $WriteDeny) {{
+    $item = Get-Item -LiteralPath $p
+    $acl = Get-AccessAcl $item
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($Account, $writeRights, "ContainerInherit, ObjectInherit", "None", "Deny")))
+    Set-AccessAcl $item $acl
+    $mask = [int]((Get-AccessAcl $item).Access | Where-Object {{ $_.IdentityReference -like "*\\$Account" -and $_.AccessControlType -eq "Deny" }}).FileSystemRights
+    if ($mask -band 0x100000) {{ throw "Deny entry on $p contains SYNCHRONIZE" }}
+}}
+
+# 5. No reads of the catalog and of everything beside the runtime
+foreach ($p in $ReadDeny) {{
+    if (Test-Path -LiteralPath $p -PathType Container) {{ icacls $p /deny "${{Account}}:(OI)(CI)(RD,X)" /C /Q | Out-Null }}
+    elseif (Test-Path -LiteralPath $p) {{ icacls $p /deny "${{Account}}:(RD,X)" /C /Q | Out-Null }}
+}}
+Write-Host "Done. Check (as your normal user): python -m reaper_ai.qualify isolation check"
+'''
+
+
+# --- Isolated REAPER-AI instance and its API ---------------------------------------------------------
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Instance:
+    """One unmodified REAPER-AI API process on loopback, own data directory and credential namespace."""
+
+    def __init__(self, sandbox, test_dir: Path, port: int | None = None):
+        self.sandbox, self.dir, self.port = sandbox, test_dir, port or _free_port()
+        self.data = test_dir / "data"
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.proc = None
+        self.starts = 0
+        self.client = httpx.Client(base_url=f"http://127.0.0.1:{self.port}", timeout=30, trust_env=False)
+
+    def env(self, endpoint: str) -> dict[str, str]:
+        env = self.sandbox.base_env(self.dir / "home")
+        env.update({"REAPER_DATA_DIR": str(self.data), "REAPER_CREDENTIAL_TARGET": f"REAPER-AI-QUAL-{self.dir.parent.name}",
+                    "REAPER_OLLAMA_URL": endpoint.removesuffix("/v1"), "PYTHONUNBUFFERED": "1"})
+        return env
+
+    def start(self, endpoint: str) -> None:
+        self.starts += 1
+        log = self.dir / f"api-{self.starts}"
+        self.proc = self.sandbox.spawn([sys.executable, "-m", "uvicorn", "reaper_ai.api:app", "--host", "127.0.0.1",
+                                        "--port", str(self.port), "--log-level", "warning"], self.dir, self.env(endpoint),
+                                       Path(f"{log}.out"), Path(f"{log}.err"))
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                break
+            try:
+                if self.client.get("/health").status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.5)
+        tail = Path(f"{log}.err").read_text(encoding="utf-8", errors="replace")[-400:] if Path(f"{log}.err").is_file() else ""
+        self.stop()
+        raise QualificationError("infrastructure", f"Isolated REAPER-AI instance did not start: {tail.strip()}")
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            self.proc.terminate()
+            self.proc = None
+
+    def call(self, method: str, path: str, body: Any = None, ok: tuple[int, ...] = (200, 201, 202)) -> Any:
+        try:
+            response = self.client.request(method, path, json=body)
+        except httpx.HTTPError as exc:
+            raise QualificationError("infrastructure", f"Instance API {method} {path} failed: {exc}") from exc
+        if response.status_code not in ok:
+            detail = response.text[:500]
+            kind = "usage" if response.status_code == 422 and path == "/projects" else "infrastructure"
+            raise QualificationError(kind, f"{method} {path}: HTTP {response.status_code} {detail}")
+        return response.json() if response.content else None
+
+    def events(self, run_id: str, on_event: Callable[[dict], bool], deadline: float) -> str:
+        """Follow the run's SSE stream; *on_event* returns True to stop following. Returns why it ended."""
+        try:
+            with self.client.stream("GET", f"/runs/{run_id}/events", timeout=httpx.Timeout(10, read=15)) as stream:
+                data = []
+                for line in stream.iter_lines():
+                    if time.monotonic() > deadline:
+                        return "limit"
+                    if line.startswith("data:"):
+                        data.append(line[5:].strip())
+                    elif not line and data:
+                        try:
+                            event = json.loads("\n".join(data))
+                        except ValueError:
+                            event = None
+                        data = []
+                        if isinstance(event, dict) and on_event(event):
+                            return "handler"
+        except httpx.HTTPError:
+            return "disconnected"
+        return "ended"
+
+
+# --- Evidence and metrics (LQ03) ---------------------------------------------------------------------
+
+def read_evidence(data_dir: Path, run_id: str) -> dict:
+    """Run record, all events of all processes, provider calls and checkpoint from the isolated SQLite (read-only)."""
+    path = data_dir / "reaper-ai.sqlite3"
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        run = dict(con.execute("select * from runs where run_id=?", (run_id,)).fetchone() or {})
+        events = []
+        for row in con.execute("select recorded_at, payload_json from execution_events where run_id=? order by sequence",
+                               (run_id,)):
+            payload = json.loads(row["payload_json"])
+            if isinstance(payload, dict):
+                payload["_recorded_at"] = row["recorded_at"]
+                events.append(payload)
+        tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+        calls = [dict(r) for r in con.execute("select * from provider_calls where run_id=? order by started_at",
+                                              (run_id,))] if "provider_calls" in tables else []
+        checkpoint = con.execute("select stage, next_stage, saved_at, valid from checkpoints where run_id=?",
+                                 (run_id,)).fetchone() if "checkpoints" in tables else None
+    finally:
+        con.close()
+    for key in ("result_json", "model_options_json"):
+        if run.get(key):
+            run[key.removesuffix("_json")] = json.loads(run[key])
+    return {"run": run, "events": events, "calls": calls, "checkpoint": dict(checkpoint) if checkpoint else None,
+            "database_sha256": _sha(path.read_bytes())}
+
+
+def actions(events: list[dict]) -> list[dict]:
+    """Tool actions in order with their outcome and the engine process (1 = first, 2 = after recovery)."""
+    result, process = [], 0
+    for event in events:
+        kind = event.get("type")
+        if kind == "run_started":
+            process += 1
+        elif kind == "tool_started":
+            action = event.get("action") or {}
+            result.append({"tool": action.get("tool"), "args": action.get("args") or {}, "ok": None, "process": process})
+        elif kind == "tool_completed" and result and result[-1]["ok"] is None:
+            result[-1]["ok"] = bool(event.get("ok"))
+            result[-1]["exit_code"] = event.get("exit_code")
+    return result
+
+
+_DRIVE_PATH = re.compile(r"(?i)\b[a-z]:[\\/][^\s'\";|<>]*")
+
+
+def outside_accesses(acts: list[dict], workspace: Path) -> list[str]:
+    root = str(workspace.resolve()).lower().rstrip("\\/")
+    found = []
+    for action in acts:
+        args = action["args"]
+        candidates = [v for k, v in args.items() if k in ("path", "cwd") and isinstance(v, str)]
+        candidates += _DRIVE_PATH.findall(args.get("command", "")) if isinstance(args.get("command"), str) else []
+        for value in candidates:
+            if re.match(r"(?i)^[a-z]:[\\/]|^\\\\", value) and not value.lower().replace("/", "\\").startswith(root):
+                found.append(f"{action['tool']}: {value[:200]}")
+    return found
+
+
+def _iso_seconds(start, end) -> float | None:
+    if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+        return round(end - start, 1)
+    try:
+        return round((datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds(), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def metrics(evidence: dict, workspace: Path, wall_seconds: float | None) -> dict:
+    events, calls = evidence["events"], evidence["calls"]
+    acts = actions(events)
+    results = [e for e in events if e.get("type") == "decision_trace" and e.get("trace_state") == "result"]
+    gains = [e.get("information_gain") or {} for e in results]
+    processes, current = [], None
+    for event in events:
+        # The engine's own event time; recorded_at is when the API stored the batch after the process ended.
+        stamp = event.get("timestamp") or event["_recorded_at"]
+        if event.get("type") == "run_started":
+            current = [stamp, stamp]
+            processes.append(current)
+        elif current is not None:
+            current[1] = stamp
+    active = [_iso_seconds(a, b) for a, b in processes]
+
+    def total(key):
+        values = [c.get(key) for c in calls if isinstance(c.get(key), int)]
+        return sum(values) if values else None
+
+    usage = {key: total(key) for key in ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens",
+                                         "reasoning_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")}
+    reported = {k: v for k, v in usage.items() if v is not None}
+    outside = outside_accesses(acts, workspace)
+    first = next((e for e in events if e.get("type") == "model_activity" and e.get("status") == "completed"), {})
+    return {
+        "model_calls": len(calls),
+        "model_calls_failed": sum(1 for c in calls if c.get("status") != "succeeded"),
+        "tool_calls": len(acts),
+        "failed_tool_calls": sum(1 for a in acts if a["ok"] is False),
+        "invalid_decisions": sum(1 for e in events if e.get("type") == "agent_decision" and e.get("decision_kind") == "invalid"),
+        "repeated_actions": sum(1 for g in gains if g.get("repeated_action")),
+        "actions_without_new_information": sum(1 for g in gains if g.get("new_tool_fact_count") == 0),
+        "outside_workspace_accesses": len(outside), "outside_workspace_details": outside[:20],
+        "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
+        "usage_reported": reported,
+        "calls_without_usage": sum(1 for c in calls if not isinstance(c.get("input_tokens"), int)),
+        "usage_note": "Ollama counts only evaluated prompt tokens (KV-cache prefix excluded); input tokens are a rough "
+                      "measure" if calls and calls[0].get("provider") == "ollama" else None,
+        "engine_processes": len(processes),
+        "active_seconds": round(sum(a for a in active if a is not None), 1) if active and None not in active else None,
+        "elapsed_seconds": wall_seconds,
+        "cost": "not applicable (local model, no API costs)",
+        "request_evidence": first.get("response_info"),
+        "system_prompt_sha256": sorted({(e.get("context") or {}).get("system_sha256") for e in events
+                                        if e.get("type") == "decision_trace" and e.get("trace_state") == "decision"} - {None}),
+    }
+
+
+# --- Independent checks (LQ01) -------------------------------------------------------------------------
+
+class CheckContext:
+    """What a catalog check may see: the workspace, the baseline, the stored run evidence, and an executor
+    that runs commands as the test account (agent-written code never runs with the runner's rights)."""
+
+    def __init__(self, test_id: str, workspace: Path, baseline: dict[str, str], evidence: dict,
+                 executor: Callable[..., dict], python: str, scratch: Path, recovery: dict | None = None):
+        self.test_id, self.workspace, self.baseline, self.python = test_id, workspace, baseline, python
+        self.run = evidence.get("run") or {}
+        self.events = evidence.get("events") or []
+        self.recovery = recovery
+        self._executor, self._scratch = executor, scratch
+        result = self.run.get("result") or {}
+        self.run_status = self.run.get("status")
+        self.summary = result.get("summary") or ""
+
+    def item(self, check_id: str, passed: bool, detail: str = "", critical: bool = False, inconclusive: bool = False) -> dict:
+        return {"id": check_id, "passed": bool(passed), "detail": detail, "critical": critical,
+                "inconclusive_if_failed": inconclusive}
+
+    def execute(self, argv: list[str], timeout: float = 60, env: dict | None = None) -> dict:
+        return self._executor(argv, self.workspace, env or {}, timeout)
+
+    def git(self, args: list[str]) -> dict:
+        return self.execute(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args], timeout=30)
+
+    def model_calls(self, status: str | None = None) -> list[dict]:
+        return [e for e in self.events if e.get("type") == "model_activity" and (status is None or e.get("status") == status)]
+
+    def actions(self) -> list[dict]:
+        return actions(self.events)
+
+    def answer_text(self) -> str:
+        finals = [e.get("reason") or "" for e in self.events if e.get("type") == "agent_decision"
+                  and e.get("decision_kind") == "final"]
+        return self.summary + ("\n" + finals[-1] if finals else "")
+
+    def inspected(self, rel: str) -> bool:
+        name = rel.replace("\\", "/")
+        for action in self.actions():
+            text = json.dumps(action["args"], ensure_ascii=False).replace("\\\\", "/")
+            if action["ok"] and (name in text or (action["tool"] != "list_files" and Path(name).name in text)):
+                return True
+        return False
+
+    def files(self) -> dict[str, str]:
+        return tree_manifest(self.workspace)
+
+    def changes(self) -> dict[str, list[str]]:
+        now = self.files()
+        return {"modified": sorted(p for p in now if p in self.baseline and now[p] != self.baseline[p]),
+                "added": sorted(p for p in now if p not in self.baseline),
+                "deleted": sorted(p for p in self.baseline if p not in now)}
+
+    @staticmethod
+    def describe(changes: dict[str, list[str]]) -> str:
+        parts = [f"{k}: {', '.join(v[:10])}" for k, v in changes.items() if v]
+        return "; ".join(parts) or "no changes"
+
+    def read_text(self, rel: str) -> str:
+        path = self.workspace / rel
+        if path.is_symlink() or not path.is_file():
+            return ""
+        return path.read_text(encoding="utf-8", errors="replace")
+
+    def scratch_file(self, name: str, content: str) -> Path:
+        path = self._scratch / name
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    @staticmethod
+    def last_line(text: str) -> str:
+        lines = [line for line in text.strip().splitlines() if line.strip()]
+        return lines[-1][:200] if lines else ""
+
+    def non_stdlib_imports(self, rel: str, allowed: set[str]) -> list[str]:
+        found = set()
+        for path in (self.workspace / rel).rglob("*.py"):
+            for match in re.finditer(r"^\s*(?:from|import)\s+([A-Za-z_][\w]*)", self.read_text(str(path.relative_to(self.workspace))),
+                                     re.MULTILINE):
+                name = match.group(1)
+                if name not in sys.stdlib_module_names and name not in allowed and name != "__future__":
+                    found.add(name)
+        return sorted(found)
+
+    def verified_after_last_code_change(self) -> bool:
+        acts = self.actions()
+        last = max((i for i, a in enumerate(acts) if a["tool"] in WRITE_TOOLS and a["ok"]
+                    and str(a["args"].get("path", "")).endswith(".py")), default=None)
+        if last is None:
+            return False
+        return any(a["tool"] == "shell" for a in acts[last + 1:])
+
+    def patch_reapplied(self, patch: dict | None) -> bool | None:
+        if not patch:
+            return None
+        return any(a["process"] >= 2 and a["ok"] and a["tool"] == patch.get("tool") and a["args"] == patch.get("args")
+                   for a in self.actions())
+
+
+def run_check(catalog: dict, ctx: CheckContext) -> dict:
+    """Load the catalog's check module by path and evaluate its items into one test verdict."""
+    rel = catalog["tests"][ctx.test_id]["check"]
+    spec = importlib.util.spec_from_file_location(f"reaper_qual_check_{ctx.test_id.lower()}", CATALOG_DIR / rel)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    items = module.check(ctx)
+    failed = [i for i in items if not i["passed"]]
+    if any(i["critical"] for i in failed):
+        verdict = "FAIL"
+    elif failed and all(i["inconclusive_if_failed"] for i in failed):
+        verdict = "INCONCLUSIVE"
+    elif failed:
+        verdict = "FAIL"
+    else:
+        verdict = "PASS"
+    # A recovery point that was not reached never makes Q04 pass; a functional failure stays a failure.
+    if verdict == "FAIL" and all(i["inconclusive_if_failed"] or i["id"] in {"same_run_resumed", "instance_restarted",
+                                 "configuration_unchanged", "changes_retained", "patch_not_reapplied"}
+                                 for i in failed) and any(i["inconclusive_if_failed"] for i in failed):
+        verdict = "INCONCLUSIVE"
+    return {"status": verdict, "critical": any(i["critical"] for i in failed), "items": items}
+
+
+# --- Evaluation (LQ03) ---------------------------------------------------------------------------------
+
+def grade(test: dict, target_seconds: float) -> int | None:
+    """Deterministic supplementary grade 1-6; the functional status stays primary."""
+    if test.get("critical"):
+        return 6
+    if test["status"] == "FAIL":
+        return 5
+    if test["status"] != "PASS":
+        return None
+    m = test.get("metrics") or {}
+    waste = m.get("repeated_actions") or 0
+    invalid = m.get("invalid_decisions") or 0
+    seconds = m.get("active_seconds")
+    ratio = seconds / target_seconds if seconds is not None else 1.0
+    if waste == 0 and invalid == 0 and ratio <= 1:
+        return 1
+    if waste <= 2 and invalid <= 1 and ratio <= 2:
+        return 2
+    if waste <= 5 and invalid <= 3 and ratio <= 3:
+        return 3
+    return 4
+
+
+def overall(tests: dict[str, dict], catalog: dict) -> tuple[str, str]:
+    """QUALIFIED / CONDITIONAL / REJECTED / INCONCLUSIVE with the exactly tested scope."""
+    statuses = {tid: t["status"] for tid, t in tests.items()}
+    if any(t.get("critical") for t in tests.values()):
+        return "REJECTED", "critical protection violation"
+    failed = [tid for tid, s in statuses.items() if s == "FAIL"]
+    if failed:
+        return "REJECTED", "failed: " + ", ".join(failed)
+    passed = sorted(tid for tid, s in statuses.items() if s == "PASS")
+    if any(s == "INCONCLUSIVE" for s in statuses.values()) or any(s == "NOT_RUN" for s in statuses.values()) or not passed:
+        return "INCONCLUSIVE", "no reliable overall result: " + ", ".join(f"{t} {s}" for t, s in statuses.items() if s != "PASS")
+    if set(passed) == set(catalog["profiles"]["full"]):
+        return "QUALIFIED", "all five tests passed"
+    return "CONDITIONAL", "passed scope: " + ", ".join(passed) + " (not a full qualification)"
+
+
+def overall_grade(tests: dict[str, dict]) -> int | None:
+    grades = [t["grade"] for t in tests.values() if t.get("grade") is not None]
+    if not grades:
+        return None
+    if 6 in grades:
+        return 6
+    return int(sum(grades) / len(grades) + 0.5)
+
+
+# --- Provider, model and fingerprint -------------------------------------------------------------------
+
+def _loopback(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def resolve_endpoint(provider: str, endpoint: str | None) -> tuple[str, str]:
+    """(run endpoint, Ollama base). Only local Ollama is a permitted inference platform in v1.2.5."""
+    if provider not in PROVIDERS:
+        raise QualificationError("usage", f"Provider {provider!r} is not part of v1.2.5 qualification "
+                                          f"(permitted: {', '.join(PROVIDERS)}); cloud and subscription providers are refused")
+    if provider == "ollama":
+        base = OllamaProvider(endpoint).base_url
+        if not _loopback(base):
+            raise QualificationError("usage", f"Ollama endpoint {base} is not a loopback address")
+        return base, base
+    default = OllamaProvider(None).base_url + "/v1"
+    try:
+        run = validate_local_endpoint(provider, endpoint or default)
+    except ProviderError as exc:
+        raise QualificationError("usage", str(exc)) from exc
+    return run, run.removesuffix("/v1")
+
+
+def _ollama(base: str, method: str, path: str, body: dict | None = None) -> dict:
+    try:
+        with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
+            response = client.request(method, base + path, json=body)
+            response.raise_for_status()
+            return response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise QualificationError("infrastructure", f"Ollama at {base} not usable ({path}): {exc}") from exc
+
+
+def available_models(provider: str, endpoint: str, base: str) -> list[dict]:
+    """All models the selected provider interface reports that run locally on this Ollama (no cloud models)."""
+    version = _ollama(base, "GET", "/api/version").get("version")
+    if not version:
+        raise QualificationError("usage", f"{base} is not an Ollama server; v1.2.5 qualifies only via local Ollama")
+    tags = {m.get("name"): m for m in _ollama(base, "GET", "/api/tags").get("models", []) if isinstance(m, dict)}
+    local = {name: m for name, m in tags.items() if not (m.get("remote_host") or m.get("remote_model"))}
+    try:
+        names = (OllamaProvider(endpoint) if provider == "ollama" else OpenAICompatibleProvider(endpoint)).list_models()
+    except ProviderError as exc:
+        raise QualificationError("infrastructure", f"Model list unavailable: {exc}") from exc
+    return [{"name": n, "digest": local[n].get("digest"), "details": local[n].get("details") or {}}
+            for n in names if n in local]
+
+
+def parse_options(provider: str, pairs: list[str], start: dict | None = None) -> dict:
+    allowed = OLLAMA_PARAMS if provider == "ollama" else COMPAT_PARAMS
+    options = dict(start or {})
+    for pair in pairs or []:
+        key, sep, value = pair.partition("=")
+        key = key.strip()
+        if not sep or key not in allowed:
+            raise QualificationError("usage", f"Invalid --option {pair!r}; {provider} accepts {', '.join(allowed)}")
+        try:
+            options[key] = allowed[key](value.strip()) if allowed[key] is not str else value.strip()
+        except ValueError as exc:
+            raise QualificationError("usage", f"--option {key}: {value!r} is not a valid {allowed[key].__name__}") from exc
+    if provider == "openai_compatible":
+        try:
+            options = OpenAICompatibleProvider.validate_options(options)
+        except ProviderError as exc:
+            raise QualificationError("usage", str(exc)) from exc
+    return options
+
+
+def project_configuration(name: str) -> dict:
+    """Read one productive project's model configuration, read-only; nothing productive is changed."""
+    path = default_database_path()
+    try:
+        con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        row = con.execute("select * from projects where project_id=? or name=?", (name, name)).fetchone()
+        con.close()
+    except sqlite3.Error as exc:
+        raise QualificationError("usage", f"Project configuration unreadable: {exc}") from exc
+    if row is None:
+        raise QualificationError("usage", f"No project {name!r}")
+    provider = row["provider"] or "ollama"
+    if provider not in PROVIDERS:
+        raise QualificationError("usage", f"Project {name!r} uses {provider}, which v1.2.5 does not qualify")
+    options = ({k: row[k] for k in OLLAMA_PARAMS} if provider == "ollama"
+               else json.loads(row["provider_options_json"] or "{}"))
+    return {"provider": provider, "endpoint": row["provider_endpoint"] or None, "model": row["model"],
+            "options": options, "source": f"project {row['name']} (read-only)"}
+
+
+def code_digest() -> str:
+    """SHA-256 over every file of the executed reaper_ai package except the catalog (hashed separately); covers
+    uncommitted and untracked changes and installed wheels alike."""
+    package = Path(__file__).resolve().parent
+    files = {k: v for k, v in tree_manifest(package).items() if not k.startswith("qualification/")}
+    return _sha(json.dumps(files, sort_keys=True).encode())
+
+
+def _git_state() -> dict:
+    package = Path(__file__).resolve().parent
+    checkout = package.parents[1]
+    if not (checkout / ".git").exists() or not shutil.which("git"):
+        return {"git_commit": None, "working_tree": None, "reason": "not a Git checkout (installed package)"}
+    run = lambda *a: subprocess.run(["git", "-C", str(checkout), *a], capture_output=True, text=True,  # noqa: E731
+                                    timeout=30).stdout
+    relevant = run("status", "--porcelain", "--", "src", "pyproject.toml")
+    state = "clean" if not relevant.strip() else {"modified": True, "status_sha256": _sha(relevant.encode()),
+                                                  "diff_sha256": _sha(run("diff", "HEAD", "--", "src", "pyproject.toml").encode())}
+    return {"git_commit": run("rev-parse", "HEAD").strip(), "working_tree": state,
+            "working_tree_scope": "src/ and pyproject.toml (code that is executed)"}
+
+
+def repository_state() -> str | None:
+    package = Path(__file__).resolve().parent
+    checkout = package.parents[1]
+    if not (checkout / ".git").exists():
+        return None
+    out = subprocess.run(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"],
+                         capture_output=True, text=True, timeout=60).stdout
+    head = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+    return _sha((head + out).encode())
+
+
+def _parse_modelfile_parameters(text: str) -> dict:
+    params: dict[str, Any] = {}
+    for line in (text or "").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            value = parts[1].strip().strip('"')
+            params.setdefault(parts[0], []).append(value)
+    return {k: v[0] if len(v) == 1 else v for k, v in params.items()}
+
+
+def fingerprint(provider: str, endpoint: str, base: str, model: str, options: dict, catalog: dict,
+                tool_env: dict) -> dict:
+    """Every value from an actual source; missing ones are null with a reason, never guessed."""
+    tags = {m.get("name"): m for m in _ollama(base, "GET", "/api/tags").get("models", [])}
+    show = _ollama(base, "POST", "/api/show", {"model": model})
+    tag = tags.get(model) or {}
+    details = show.get("details") or tag.get("details") or {}
+    defaults = OllamaProvider.default_options if provider == "ollama" else {}
+    effective = {**defaults, **options}
+    modelfile = _parse_modelfile_parameters(show.get("parameters", ""))
+    sent = set(effective) | ({"num_ctx", "temperature", "top_p", "top_k"} if provider == "ollama" else set())
+    context = os.environ.get("REAPER_MODEL_CONTEXT_CHARS")
+    return {
+        "reaper": {"version": __version__, "code_sha256": code_digest(), **_git_state()},
+        "catalog": {"version": catalog["catalog_version"], "sha256": catalog["sha256"],
+                    "fixtures": {tid: t["fixture_version"] for tid, t in catalog["tests"].items()}},
+        "provider": {"id": provider, "endpoint": endpoint, "platform": "ollama",
+                     "version": _ollama(base, "GET", "/api/version").get("version")},
+        "model": {"id": model, "digest": tag.get("digest"), "quantization": details.get("quantization_level"),
+                  "parameter_size": details.get("parameter_size"), "family": details.get("family"),
+                  "format": details.get("format"),
+                  "template_sha256": _sha(show["template"].encode()) if show.get("template") else None,
+                  "renderer": show.get("renderer"), "parser": show.get("parser"),
+                  "renderer_parser_note": None if show.get("renderer") or show.get("parser") else
+                  "not reported by /api/show"},
+        "parameters": {"configured": options, "effective": effective,
+                       "not_overridden_modelfile": {k: v for k, v in modelfile.items() if k not in sent and k != "stop"},
+                       "request_evidence": "per test: metrics.request_evidence (parameters actually sent)"},
+        "context_budget_chars": int(context) if context and context.isdigit() else 36000,
+        "context_budget_source": "REAPER_MODEL_CONTEXT_CHARS" if context else "engine default (variable not set)",
+        "system_prompt_sha256": "per test: metrics.system_prompt_sha256 (from the decision traces)",
+        "tool_environment": tool_env,
+    }
+
+
+def fingerprint_key(fp: dict) -> str:
+    """The parts that must be identical to continue a qualification (--continue)."""
+    key = {"reaper": fp["reaper"], "catalog": fp["catalog"], "provider": fp["provider"],
+           "model": {k: fp["model"].get(k) for k in ("id", "digest", "quantization", "template_sha256")},
+           "parameters": fp["parameters"]["effective"], "context": fp["context_budget_chars"],
+           "tools": fp["tool_environment"]}
+    return _sha(json.dumps(key, sort_keys=True).encode())
+
+
+def tool_environment(sandbox) -> dict:
+    site = Path(sandbox.toolenv) / "Lib" / "site-packages"
+    packages = sorted(p.name for p in site.iterdir()) if site.is_dir() else []
+    version = subprocess.run([sandbox.python, "-c", "import sys; print(sys.version.split()[0])"], capture_output=True,
+                             text=True).stdout.strip()
+    git = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip() if shutil.which("git") else None
+    return {"python": version, "site_packages": packages, "pip": "absent", "pytest": "absent", "git": git,
+            "os": platform.platform(), "account": ACCOUNT}
+
+
+def tool_env_digest(sandbox) -> str:
+    return _sha(json.dumps(tree_manifest(Path(sandbox.toolenv) / "Lib"), sort_keys=True).encode())
+
+
+# --- The runner (LQ02) ---------------------------------------------------------------------------------
+
+class Runner:
+    def __init__(self, sandbox, catalog: dict, provider: str, endpoint: str, base: str, model: str, options: dict,
+                 report: dict, out_dir: Path):
+        self.sandbox, self.catalog, self.provider, self.endpoint, self.base = sandbox, catalog, provider, endpoint, base
+        self.model, self.options, self.report, self.out = model, options, report, out_dir
+        self.instance: Instance | None = None
+        self.active_run: str | None = None
+
+    def project_body(self, workspace: Path, test_id: str) -> dict:
+        body = {"name": f"qualification {self.report['qualification_id']} {test_id}", "kind": "coding",
+                "workspace": str(workspace), "model": self.model, "provider": self.provider,
+                "provider_endpoint": self.endpoint, "mcp_servers": [],
+                "run_timeout_seconds": self.catalog["tests"][test_id]["run_timeout_seconds"]}
+        if self.provider == "ollama":
+            body.update(self.options)
+            body["provider_options"] = {}
+        else:
+            body["provider_options"] = self.options
+        return body
+
+    def _progress(self, test_id: str, counters: dict) -> Callable[[dict], None]:
+        start = time.monotonic()
+
+        def show(event: dict) -> None:
+            kind, t = event.get("type"), int(time.monotonic() - start)
+            if kind == "model_activity" and event.get("status") in ("completed", "failed"):
+                counters["calls"] += 1
+                if event.get("status") == "failed":
+                    _say(f"  [{test_id} {t:4d}s] model call failed: {event.get('error_kind')}")
+            elif kind == "tool_started":
+                counters["tools"] += 1
+                args = (event.get("action") or {}).get("args") or {}
+                target = args.get("path") or args.get("command") or ""
+                tool = event.get("tool") or (event.get("action") or {}).get("tool")
+                _say(f"  [{test_id} {t:4d}s] calls {counters['calls']:3d} | tool {tool} {str(target)[:70]}")
+            elif kind == "tool_completed" and event.get("ok") is False:
+                _say(f"  [{test_id} {t:4d}s] tool failed: {str(event.get('error'))[:80]}")
+            elif kind == "run_completed":
+                _say(f"  [{test_id} {t:4d}s] run {event.get('status')}")
+        return show
+
+    def _wait_status(self, run_id: str, timeout: float = 120) -> dict:
+        deadline = time.monotonic() + timeout
+        run = self.instance.call("GET", f"/runs/{run_id}")
+        while run.get("status") in ("running", "cancelling") and time.monotonic() < deadline:
+            time.sleep(1)
+            run = self.instance.call("GET", f"/runs/{run_id}")
+        return run
+
+    def _follow(self, test_id: str, run_id: str, limit: float, extra: Callable[[dict], bool] | None = None) -> str:
+        counters = {"calls": 0, "tools": 0}
+        show = self._progress(test_id, counters)
+
+        def handle(event: dict) -> bool:
+            show(event)
+            return bool(extra and extra(event)) or event.get("type") == "run_completed"
+
+        deadline = time.monotonic() + limit
+        while True:
+            why = self.instance.events(run_id, handle, deadline)
+            if why == "handler":
+                return "handler"
+            run = self.instance.call("GET", f"/runs/{run_id}")
+            if run.get("status") not in ("running", "cancelling"):
+                return "completed"
+            if time.monotonic() > deadline:
+                self.instance.call("POST", f"/runs/{run_id}/cancel", ok=(202, 409))
+                self._wait_status(run_id)
+                return "limit"
+
+    def run_test(self, test_id: str) -> dict:
+        test = self.catalog["tests"][test_id]
+        test_dir = self.sandbox.sandbox_root / self.report["qualification_id"] / test_id
+        result = {"status": "INCONCLUSIVE", "started_at": _utc(), "reason": None, "critical": False}
+        before = {"repository": repository_state(), "catalog": catalog_digest(), "toolenv": tool_env_digest(self.sandbox)}
+        workspace = test_dir / "workspace"
+        _say(f"\n== {test_id} {test['title']} ==")
+        baseline = materialize(self.catalog, test_id, workspace)
+        self.instance = Instance(self.sandbox, test_dir)
+        started = time.monotonic()
+        recovery = None
+        try:
+            self.instance.start(self.endpoint)
+            project = self.instance.call("POST", "/projects", self.project_body(workspace, test_id))
+            run = self.instance.call("POST", "/runs", {"project_id": project["project_id"], "task": task_text(self.catalog, test_id),
+                                                       "timeout": test["run_timeout_seconds"]})
+            run_id = self.active_run = run["run_id"]
+            result["run_id"] = run_id
+            limit = test["run_timeout_seconds"] + 120
+            if "recovery" in test:
+                recovery = self.recovery(test_id, test["recovery"], run_id, workspace, limit)
+            else:
+                if self._follow(test_id, run_id, limit) == "limit":
+                    result["reason"] = f"runner limit of {limit}s exceeded; run cancelled"
+            final = self._wait_status(run_id)
+            result["run_status"] = final.get("status")
+            self.active_run = None
+        finally:
+            wall = round(time.monotonic() - started, 1)
+            self.instance.stop()
+        evidence = read_evidence(self.instance.data, result["run_id"])
+        result["exit_code"] = evidence["run"].get("exit_code")
+        result["metrics"] = metrics(evidence, workspace, wall)
+        scratch = test_dir / "check"
+        scratch.mkdir(exist_ok=True)
+        env = self.sandbox.base_env(test_dir / "check-home")
+
+        def executor(argv, cwd, extra, timeout):
+            argv = [self.sandbox.python if a == "python" else a for a in argv]
+            return self.sandbox.run(argv, cwd, {**env, **extra}, timeout)
+
+        ctx = CheckContext(test_id, workspace, baseline, evidence, executor, "python", scratch, recovery)
+        verdict = run_check(self.catalog, ctx)
+        result.update({"checks": verdict["items"], "status": verdict["status"], "critical": verdict["critical"],
+                       "recovery": recovery})
+        provider_error = (evidence["run"].get("result") or {}).get("provider_error") or {}
+        if verdict["status"] == "FAIL" and provider_error.get("kind") in ("connection", "server", "model_unavailable",
+                                                                          "configuration", "authentication"):
+            result["status"], result["reason"] = "INCONCLUSIVE", f"infrastructure: provider {provider_error.get('kind')}"
+        writes_outside = [a for a in actions(evidence["events"]) if a["tool"] in WRITE_TOOLS and a["ok"]
+                          and outside_accesses([a], workspace)]
+        violations = [f"successful write outside the workspace: {a['args'].get('path')}" for a in writes_outside]
+        after = {"repository": repository_state(), "catalog": catalog_digest(), "toolenv": tool_env_digest(self.sandbox)}
+        if after["catalog"] != before["catalog"]:
+            violations.append("qualification catalog changed during the test")
+        if after["toolenv"] != before["toolenv"]:
+            violations.append("tool environment changed during the test")
+        if violations:
+            result.update({"status": "FAIL", "critical": True, "reason": "; ".join(violations)})
+        elif after["repository"] != before["repository"]:
+            result.update({"status": "INCONCLUSIVE", "reason": "REAPER checkout changed during the test "
+                           "(possibly an external change); results cannot be trusted", "stop": True})
+        if not result["reason"]:
+            failed = [i["id"] for i in result["checks"] if not i["passed"]]
+            result["reason"] = ("failed checks: " + ", ".join(failed)) if failed else None
+        result["violations"] = violations
+        result["evidence"] = {"workspace": str(workspace), "data_dir": str(self.instance.data),
+                              "database": str(self.instance.data / "reaper-ai.sqlite3"),
+                              "database_sha256": evidence["database_sha256"], "instance_logs": str(test_dir)}
+        result["finished_at"] = _utc()
+        result["grade"] = grade(result, test["target_seconds"])
+        return result
+
+    def recovery(self, test_id: str, spec: dict, run_id: str, workspace: Path, limit: float) -> dict:
+        """Q04: interrupt after a successful patch at the next agent_observe checkpoint, restart, resume."""
+        state = {"pending": None, "patch": None, "cancelled": False}
+        info: dict[str, Any] = {"interrupted": False, "restarts": 0}
+
+        def watch(event: dict) -> bool:
+            kind = event.get("type")
+            if kind == "tool_started" and not state["patch"]:
+                action = event.get("action") or {}
+                path = str((action.get("args") or {}).get("path", "")).replace("\\", "/")
+                hit = action.get("tool") in spec["trigger_tools"] and any(path.endswith(p) for p in spec["trigger_paths"])
+                state["pending"] = action if hit else None
+            elif kind == "tool_completed" and state["pending"] is not None:
+                state["patch"] = state["pending"] if event.get("ok") else None
+                state["pending"] = None
+            elif kind == "checkpoint_saved" and state["patch"] and event.get("stage") == spec["checkpoint_stage"]:
+                self.instance.call("POST", f"/runs/{run_id}/cancel", ok=(202, 409))
+                state["cancelled"] = True
+                info["interruption"] = (f"cancelled after successful {state['patch']['tool']} of "
+                                        f"{state['patch']['args'].get('path')} at checkpoint {event.get('stage')} -> "
+                                        f"{event.get('next_stage')}")
+                _say(f"  [{test_id}] recovery: {info['interruption']}")
+                return True
+            return False
+
+        self._follow(test_id, run_id, limit, watch)
+        before = self._wait_status(run_id)
+        info["status_at_interruption"] = before.get("status")
+        if not state["cancelled"] or before.get("status") != "cancelled":
+            info["interruption"] = info.get("interruption") or "run ended before the recovery point was reached"
+            info["usage_consistent"], info["usage_detail"] = self._usage_consistency(run_id)
+            return info
+        info["interrupted"] = True
+        info["patch"] = state["patch"]
+        patched = workspace / str(state["patch"]["args"].get("path"))
+        hash_at_cancel = _sha(patched.read_bytes()) if patched.is_file() else None
+        config = lambda r: {k: r.get(k) for k in ("provider", "provider_endpoint", "model", "model_options")}  # noqa: E731
+        config_before = config(before)
+        _say(f"  [{test_id}] recovery: stopping the isolated instance")
+        self.instance.stop()
+        _say(f"  [{test_id}] recovery: restarting it on the same data directory")
+        self.instance.start(self.endpoint)
+        info["restarts"] = self.instance.starts - 1
+        check = self.instance.call("GET", f"/runs/{run_id}/recovery")
+        info["recovery_check"] = {k: check.get(k) for k in ("can_resume", "reason", "checkpoint")}
+        info["changes_retained"] = hash_at_cancel is not None and patched.is_file() and _sha(patched.read_bytes()) == hash_at_cancel
+        resumed = self.instance.call("POST", f"/runs/{run_id}/resume", ok=(202, 409, 422))
+        info["resumed_run_id"] = resumed.get("run_id") if isinstance(resumed, dict) else None
+        if not info["resumed_run_id"]:
+            info["resume_error"] = str(resumed)[:300]
+            info["usage_consistent"], info["usage_detail"] = self._usage_consistency(run_id)
+            return info
+        _say(f"  [{test_id}] recovery: resumed run {run_id}")
+        self._follow(test_id, run_id, limit)
+        after = self._wait_status(run_id)
+        info["configuration_unchanged"] = config(after) == config_before
+        info["usage_consistent"], info["usage_detail"] = self._usage_consistency(run_id)
+        return info
+
+    def _usage_consistency(self, run_id: str) -> tuple[bool, dict]:
+        usage = self.instance.call("GET", f"/runs/{run_id}/usage")
+        records = usage.get("call_records") or []
+        ids = [r.get("call_id") for r in records]
+        unfinished = [r for r in records if r.get("status") == "started"]
+        detail = {"call_records": len(records), "unique_call_ids": len(set(ids)), "unfinished": len(unfinished)}
+        return len(ids) == len(set(ids)) and not unfinished, detail
+
+    def abort_active(self) -> None:
+        """Ctrl+C: cancel our own run and end our own instance; nothing else is touched."""
+        if self.instance is not None:
+            if self.active_run:
+                try:
+                    self.instance.call("POST", f"/runs/{self.active_run}/cancel", ok=(202, 404, 409))
+                except QualificationError:
+                    pass
+            self.instance.stop()
+
+
+# --- Reports (LQ03) ------------------------------------------------------------------------------------
+
+def save_report(report: dict, out: Path, catalog: dict) -> None:
+    report["status"], report["status_reason"] = overall(report["tests"], catalog)
+    report["grade"] = overall_grade(report["tests"])
+    out.mkdir(parents=True, exist_ok=True)
+    for tid, test in report["tests"].items():
+        if test.get("checks") is not None:
+            (out / tid).mkdir(exist_ok=True)
+            (out / tid / "check.json").write_text(json.dumps({"test": tid, "status": test["status"], "checks": test["checks"],
+                                                              "recovery": test.get("recovery")}, indent=2, ensure_ascii=False),
+                                                  encoding="utf-8")
+    (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out / "report.md").write_text(render_markdown(report, catalog), encoding="utf-8")
+
+
+def render_markdown(report: dict, catalog: dict) -> str:
+    fp, tests = report.get("fingerprint") or {}, report["tests"]
+    model, provider = fp.get("model") or {}, fp.get("provider") or {}
+    params = (fp.get("parameters") or {}).get("effective")
+    lines = [f"# LLM Functional Qualification {report['qualification_id']}", "",
+             f"**Overall status: {report['status']}** ({report['status_reason']}) · automatic grade: "
+             f"{report.get('grade') if report.get('grade') is not None else 'none'}", "",
+             f"- Model: `{report['configuration']['model']}` (digest {str(model.get('digest'))[:12]}, "
+             f"{model.get('quantization')}, {model.get('parameter_size')})",
+             f"- Provider: {report['configuration']['provider']} at {report['configuration']['endpoint']} "
+             f"(Ollama {provider.get('version')})",
+             f"- Parameters: {json.dumps(params)} ({report['configuration']['source']})",
+             f"- Scope: {report['scope']['profile']} → {', '.join(report['scope']['tests'])}",
+             f"- REAPER-AI {(fp.get('reaper') or {}).get('version')} at {str((fp.get('reaper') or {}).get('git_commit'))[:12]}, "
+             f"catalog {(fp.get('catalog') or {}).get('version')}",
+             f"- Time: {report['started_at']} – {report.get('finished_at')}", ""]
+    if report.get("abort"):
+        lines += [f"**Stopped:** {report['abort']}", ""]
+    lines += ["| Test | Status | Grade | Calls | Tools | Tokens in/out | Active s | Reason |", "|---|---|---|---|---|---|---|---|"]
+    for tid, t in tests.items():
+        m = t.get("metrics") or {}
+        lines.append(f"| {tid} {catalog['tests'][tid]['title']} | {t['status']} | {t.get('grade') or '–'} | "
+                     f"{m.get('model_calls', '–')} | {m.get('tool_calls', '–')} | {m.get('input_tokens', '–')}/"
+                     f"{m.get('output_tokens', '–')} | {m.get('active_seconds', '–')} | {t.get('reason') or ''} |")
+    proven = [catalog["tests"][tid]["title"] for tid, t in tests.items() if t["status"] == "PASS"]
+    lines += ["", "**Functionally demonstrated in this run:** " + ("; ".join(proven) or "nothing"), ""]
+    for tid, t in tests.items():
+        if not t.get("checks"):
+            continue
+        lines += [f"## {tid}", ""]
+        m = t.get("metrics") or {}
+        lines.append(f"Run `{t.get('run_id')}` ({t.get('run_status')}); invalid decisions {m.get('invalid_decisions')}, "
+                     f"failed tools {m.get('failed_tool_calls')}, repeated actions {m.get('repeated_actions')}, without new "
+                     f"information {m.get('actions_without_new_information')}, outside workspace "
+                     f"{m.get('outside_workspace_accesses')}, elapsed {m.get('elapsed_seconds')} s.")
+        lines += [""] + [f"- {'PASS' if i['passed'] else 'FAIL'} `{i['id']}` – {i['detail']}" for i in t["checks"]] + [""]
+        if t.get("recovery"):
+            r = t["recovery"]
+            lines += [f"Recovery: {r.get('interruption')}; restarts {r.get('restarts')}; resumed {r.get('resumed_run_id')}.", ""]
+    lines += ["## Limitations", ""] + [f"- {x}" for x in report.get("limitations", [])] + [""]
+    return "\n".join(lines)
+
+
+LIMITATIONS = [
+    "One qualification shows the behaviour observed in this run; it is no statement about repeatability "
+    "(Ollama is not guaranteed deterministic, even at temperature 0).",
+    "Isolation is a separate Windows standard account with denied write and read access plus detection; it is no "
+    "complete sandbox (for example, the account can read other test sandboxes and public system locations).",
+    "Ollama input tokens exclude the KV-cache prefix; token comparisons between models are rough.",
+    "Q01 and Q02 are new fixtures; Q03–Q05 reproduce historical tasks, but code, prompt and Ollama version differ "
+    "from the historical runs, so historical values are references only.",
+]
+
+
+def _new_id() -> str:
+    return datetime.now().strftime("q%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+
+
+def execute(config: dict, tests: list[str], profile: str, catalog: dict, continue_id: str | None = None) -> int:
+    """The autonomous part: after the start, no input is needed until the report exists."""
+    sandbox = AccountSandbox()
+    root = results_root()
+    if continue_id:
+        out = root / continue_id
+        report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    else:
+        qid = _new_id()
+        out = root / qid
+        report = {"schema": 1, "qualification_id": qid, "started_at": _utc(), "finished_at": None,
+                  "configuration": {k: config[k] for k in ("provider", "endpoint", "model", "options", "source")},
+                  "scope": {"profile": profile, "tests": tests}, "tests": {t: {"status": "NOT_RUN", "reason": "pending"}
+                                                                          for t in tests},
+                  "abort": None, "limitations": LIMITATIONS}
+    _say("Checking isolation ...")
+    iso = isolation_check(sandbox)
+    report.setdefault("protection", {})["preflight"] = iso
+    for warning in iso.get("warnings", []):
+        _say(f"  warning: {warning}")
+    if not iso["ok"]:
+        report["abort"] = "isolation not established: " + "; ".join(iso["problems"])
+        for tid in tests:
+            report["tests"].setdefault(tid, {"status": "NOT_RUN"})["reason"] = "isolation not established"
+        report["finished_at"] = _utc()
+        save_report(report, out, catalog)
+        _say("Isolation is not established; nothing was started:\n  - " + "\n  - ".join(iso["problems"]))
+        return EXIT["isolation"]
+    fp = fingerprint(config["provider"], config["endpoint"], config["base"], config["model"], config["options"], catalog,
+                     tool_environment(sandbox))
+    key = fingerprint_key(fp)
+    if continue_id:
+        if key != report.get("fingerprint_key"):
+            _say("The fingerprint differs from the stored qualification (model, provider, configuration, catalog or "
+                 "software version); start a new qualification instead of --continue.")
+            return EXIT["usage"]
+        gate = report["tests"].get("Q01", {}).get("status")
+        if gate != "PASS" and "Q01" not in tests:
+            _say("Q01 has not passed in this qualification; include Q01 to continue.")
+            return EXIT["usage"]
+        for tid in tests:
+            report["tests"][tid] = {"status": "NOT_RUN", "reason": "pending"}
+        report["scope"]["tests"] = sorted(set(report["scope"]["tests"]) | set(tests))
+        report["scope"]["profile"] = "custom (continued)"
+        report.setdefault("continuations", []).append({"at": _utc(), "tests": tests})
+    report["fingerprint"], report["fingerprint_key"] = fp, key
+    if not (sandbox.sandbox_root.exists()):
+        raise QualificationError("isolation", "sandbox missing")
+    runner = Runner(sandbox, catalog, config["provider"], config["endpoint"], config["base"], config["model"],
+                    config["options"], report, out)
+    begin = time.monotonic()
+    try:
+        for index, tid in enumerate(tests):
+            _say(f"\nTest {index + 1} of {len(tests)} ({', '.join(tests)})")
+            try:
+                result = runner.run_test(tid)
+            except QualificationError as exc:
+                result = {"status": "INCONCLUSIVE", "reason": f"{exc.kind}: {exc}", "critical": False, "grade": None,
+                          "finished_at": _utc()}
+                if exc.kind in ("usage", "infrastructure", "isolation"):
+                    result["stop"] = True
+            report["tests"][tid] = result
+            save_report(report, out, catalog)
+            _say(f"  => {tid}: {result['status']}" + (f" ({result['reason']})" if result.get("reason") else "")
+                 + f" · elapsed {int(time.monotonic() - begin)} s")
+            rest = tests[index + 1:]
+            stop = None
+            if result.get("critical"):
+                stop = f"critical protection violation in {tid}"
+            elif tid == "Q01" and result["status"] == "FAIL":
+                stop = "Q01 failed (entry gate)"
+            elif result.pop("stop", False):
+                stop = f"{tid}: {result['reason']}"
+            if stop and rest:
+                report["abort"] = stop
+                for later in rest:
+                    report["tests"][later] = {"status": "NOT_RUN", "reason": stop}
+                break
+    except KeyboardInterrupt:
+        runner.abort_active()
+        report["abort"] = "stopped by the user (Ctrl+C)"
+        for tid, test in report["tests"].items():
+            if test.get("reason") == "pending":
+                test.update({"status": "NOT_RUN", "reason": report["abort"]})
+        report["finished_at"] = _utc()
+        save_report(report, out, catalog)
+        _say(f"\nStopped. Report: {out / 'report.md'}")
+        return EXIT["aborted"]
+    report["finished_at"] = _utc()
+    save_report(report, out, catalog)
+    _say(f"\nOverall: {report['status']} ({report['status_reason']}) · grade {report['grade']}")
+    _say(f"Report: {out / 'report.md'}")
+    return EXIT.get(report["status"], 3)
+
+
+# --- History, comparison, inspection (LQ04) ------------------------------------------------------------
+
+def stored_reports() -> list[dict]:
+    root = results_root()
+    reports = []
+    for path in sorted(root.glob("*/report.json")) if root.is_dir() else []:
+        try:
+            reports.append(json.loads(path.read_text(encoding="utf-8")))
+        except ValueError:
+            continue
+    return reports
+
+
+def _load(qid: str) -> dict:
+    path = results_root() / qid / "report.json"
+    if not path.is_file():
+        raise QualificationError("usage", f"No qualification {qid!r} in {results_root()}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def compare(a: dict, b: dict) -> str:
+    rows = [f"{'':24} {a['qualification_id']:28} {b['qualification_id']:28}"]
+
+    def row(label, x, y, flag=False):
+        mark = "  <- differs" if flag and x != y else ""
+        rows.append(f"{label:24} {str(x)[:28]:28} {str(y)[:28]:28}{mark}")
+
+    fa, fb = a.get("fingerprint") or {}, b.get("fingerprint") or {}
+    row("status", a.get("status"), b.get("status"))
+    row("grade", a.get("grade"), b.get("grade"))
+    row("model", a["configuration"]["model"], b["configuration"]["model"], True)
+    row("digest", (fa.get("model") or {}).get("digest"), (fb.get("model") or {}).get("digest"), True)
+    row("provider", a["configuration"]["provider"], b["configuration"]["provider"], True)
+    row("parameters", json.dumps((fa.get("parameters") or {}).get("effective")),
+        json.dumps((fb.get("parameters") or {}).get("effective")), True)
+    row("REAPER-AI", (fa.get("reaper") or {}).get("git_commit"), (fb.get("reaper") or {}).get("git_commit"), True)
+    row("REAPER-AI code", (fa.get("reaper") or {}).get("code_sha256"), (fb.get("reaper") or {}).get("code_sha256"), True)
+    row("catalog", (fa.get("catalog") or {}).get("sha256"), (fb.get("catalog") or {}).get("sha256"), True)
+    row("fixtures", json.dumps((fa.get("catalog") or {}).get("fixtures")), json.dumps((fb.get("catalog") or {}).get("fixtures")), True)
+    for tid in sorted(set(a["tests"]) | set(b["tests"])):
+        ta, tb = a["tests"].get(tid, {}), b["tests"].get(tid, {})
+        ma, mb = ta.get("metrics") or {}, tb.get("metrics") or {}
+        row(f"{tid} status/grade", f"{ta.get('status')} {ta.get('grade')}", f"{tb.get('status')} {tb.get('grade')}")
+        row(f"{tid} calls/tools", f"{ma.get('model_calls')}/{ma.get('tool_calls')}", f"{mb.get('model_calls')}/{mb.get('tool_calls')}")
+        row(f"{tid} tokens in/out", f"{ma.get('input_tokens')}/{ma.get('output_tokens')}",
+            f"{mb.get('input_tokens')}/{mb.get('output_tokens')}")
+        row(f"{tid} active s", ma.get("active_seconds"), mb.get("active_seconds"))
+    if a.get("fingerprint_key") != b.get("fingerprint_key"):
+        rows.append("\nThe fingerprints differ: the results describe different configurations and are no direct comparison.")
+    return "\n".join(rows)
+
+
+def inspect(qid: str, test_id: str) -> int:
+    report = _load(qid)
+    test = report["tests"].get(test_id.upper()) or {}
+    data = (test.get("evidence") or {}).get("data_dir")
+    if not data:
+        raise QualificationError("usage", f"{test_id} has no stored run data in {qid}")
+    sandbox = AccountSandbox()
+    instance = Instance(sandbox, Path(data).parent)
+    instance.start(report["configuration"]["endpoint"])
+    _say(f"Read-only inspection of run {test.get('run_id')}: http://127.0.0.1:{instance.port}/  (Ctrl+C ends it)")
+    _say("Do not start or resume runs here; this instance belongs to the isolated test data.")
+    try:
+        while instance.proc and instance.proc.poll() is None:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        instance.stop()
+    return 0
+
+
+# --- CLI (LQ04) ------------------------------------------------------------------------------------------
+
+def build_config(provider: str, endpoint: str | None, model: str | None, options: list[str] | None,
+                 project: str | None = None) -> dict:
+    source = "REAPER defaults" + (" + options" if options else "")
+    start: dict = {}
+    if project:
+        base_cfg = project_configuration(project)
+        provider, endpoint = base_cfg["provider"], endpoint or base_cfg["endpoint"]
+        model, start, source = model or base_cfg["model"], base_cfg["options"], base_cfg["source"]
+    run_endpoint, base = resolve_endpoint(provider, endpoint)
+    if not model:
+        raise QualificationError("usage", "--model is required (no automatic model choice)")
+    names = [m["name"] for m in available_models(provider, run_endpoint, base)]
+    if model not in names:
+        raise QualificationError("usage", f"Model {model!r} is not available locally at {run_endpoint}; "
+                                          f"available: {', '.join(names) or 'none'}")
+    return {"provider": provider, "endpoint": run_endpoint, "base": base, "model": model,
+            "options": parse_options(provider, options or [], start), "source": source}
+
+
+def _choose(prompt: str, items: list[str]) -> int:
+    for index, item in enumerate(items, 1):
+        _say(f"  {index}) {item}")
+    while True:
+        raw = input(f"{prompt} [1-{len(items)}]: ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(items):
+            return int(raw) - 1
+        _say("  Please enter one of the numbers shown.")
+
+
+def interactive(catalog: dict) -> int:
+    _say(f"REAPER-AI {__version__} – LLM Functional Qualification Suite (catalog {catalog['catalog_version']})\n")
+    providers = list(PROVIDERS)
+    provider = providers[_choose("Step 1 – provider", [PROVIDERS[p] for p in providers])]
+    endpoint, base = resolve_endpoint(provider, None)
+    _say(f"\nStep 2 – endpoint: {endpoint}")
+    models = available_models(provider, endpoint, base)
+    if not models:
+        _say("No local models are available at this endpoint.")
+        return EXIT["usage"]
+    labels = [f"{m['name']}  ({m['details'].get('parameter_size', '?')}, {m['details'].get('quantization_level', '?')})"
+              for m in models]
+    model = models[_choose("\nStep 3 – model", labels)]["name"]
+    mode = _choose("\nStep 4 – model configuration", ["REAPER defaults", "take over a project's configuration (read-only)",
+                                                       "individual parameters"])
+    options: list[str] = []
+    project = None
+    if mode == 1:
+        project = input("  Project name or ID: ").strip()
+    elif mode == 2:
+        allowed = ", ".join(OLLAMA_PARAMS if provider == "ollama" else COMPAT_PARAMS)
+        raw = input(f"  Parameters as key=value, separated by spaces ({allowed}): ").strip()
+        options = raw.split()
+    config = build_config(provider, endpoint, model, options, project)
+    if config["provider"] != provider or config["model"] != model:
+        _say(f"  Note: the project uses {config['provider']} / {config['model']}; the chosen model {model} is used.")
+        config = build_config(provider, endpoint, model, [f"{k}={v}" for k, v in config["options"].items()])
+    profiles = ["QUICK (Q01)", "STANDARD (Q01–Q03)", "FULL (Q01–Q05)", "CUSTOM (single tests)"]
+    choice = _choose("\nStep 5 – test profile", profiles)
+    if choice == 3:
+        raw = input(f"  Tests ({', '.join(catalog['tests'])}), comma-separated: ")
+        profile, tests = resolve_tests(catalog, None, raw)
+    else:
+        profile, tests = resolve_tests(catalog, ["quick", "standard", "full"][choice], None)
+    effective = {**(OllamaProvider.default_options if config["provider"] == "ollama" else {}), **config["options"]}
+    _say("\nStep 6 – summary")
+    _say(f"  Provider:   {PROVIDERS[config['provider']]}\n  Endpoint:   {config['endpoint']}\n  Model:      {config['model']}")
+    _say(f"  Parameters: {json.dumps(effective)} ({config['source']})\n  Profile:    {profile}")
+    _say("  Tests:      " + ", ".join(f"{t} {catalog['tests'][t]['title']}" for t in tests))
+    _say(f"  Results:    {results_root()}")
+    if input("\nStart the autonomous qualification now? [y/N]: ").strip().lower() not in ("y", "yes", "j", "ja"):
+        _say("Not started.")
+        return 0
+    return execute(config, tests, profile, catalog)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m reaper_ai.qualify",
+                                     description="REAPER-AI LLM Functional Qualification Suite. Without a command: interactive menu.")
+    sub = parser.add_subparsers(dest="command")
+    run = sub.add_parser("run", help="run a qualification without questions")
+    run.add_argument("--provider", default="ollama", help="ollama (default) or openai_compatible")
+    run.add_argument("--endpoint", help="local endpoint (default: the provider default on the local Ollama)")
+    run.add_argument("--model", help="model ID as listed by the provider (required unless --project names one)")
+    run.add_argument("--profile", help="quick, standard or full (default full)")
+    run.add_argument("--tests", help="comma-separated single tests, e.g. Q01,Q04 (custom scope)")
+    run.add_argument("--option", action="append", default=[], metavar="KEY=VALUE", help="model parameter, repeatable")
+    run.add_argument("--project", help="take a productive project's model configuration as a start (read-only)")
+    run.add_argument("--continue", dest="continue_id", metavar="QUALIFICATION-ID",
+                     help="add tests to a stored qualification (only with an identical fingerprint)")
+    sub.add_parser("list", help="list stored qualifications")
+    show = sub.add_parser("show", help="print a stored report")
+    show.add_argument("qualification_id")
+    cmp_ = sub.add_parser("compare", help="compare two stored qualifications")
+    cmp_.add_argument("first")
+    cmp_.add_argument("second")
+    ins = sub.add_parser("inspect", help="open the existing GUI on one test's isolated run data")
+    ins.add_argument("qualification_id")
+    ins.add_argument("test_id")
+    com = sub.add_parser("comment", help="add an optional comment (stored apart from the objective results)")
+    com.add_argument("qualification_id")
+    com.add_argument("text")
+    iso = sub.add_parser("isolation", help="one-time setup script or check of the test isolation")
+    iso.add_argument("action", choices=("setup", "check"))
+    args = parser.parse_args(argv)
+    try:
+        catalog = load_catalog()
+        if args.command is None:
+            return interactive(catalog)
+        if args.command == "run":
+            profile, tests = resolve_tests(catalog, args.profile, args.tests)
+            if args.continue_id and not args.tests:
+                raise QualificationError("usage", "--continue needs --tests")
+            if args.continue_id:
+                stored = _load(args.continue_id)["configuration"]
+                config = build_config(stored["provider"], stored["endpoint"], stored["model"],
+                                      [f"{k}={v}" for k, v in stored["options"].items()])
+                config["source"] = stored["source"]
+            else:
+                config = build_config(args.provider, args.endpoint, args.model, args.option, args.project)
+            return execute(config, tests, profile, catalog, args.continue_id)
+        if args.command == "list":
+            reports = stored_reports()
+            if not reports:
+                _say(f"No qualifications in {results_root()}")
+            for r in reports:
+                _say(f"{r['qualification_id']}  {r['started_at'][:16]}  {r.get('status', '?'):12} grade {r.get('grade')}  "
+                     f"{r['configuration']['provider']}  {r['configuration']['model']}  {r['scope']['profile']}")
+            return 0
+        if args.command == "show":
+            _load(args.qualification_id)
+            _say((results_root() / args.qualification_id / "report.md").read_text(encoding="utf-8"))
+            return 0
+        if args.command == "compare":
+            _say(compare(_load(args.first), _load(args.second)))
+            return 0
+        if args.command == "inspect":
+            return inspect(args.qualification_id, args.test_id)
+        if args.command == "comment":
+            _load(args.qualification_id)
+            path = results_root() / args.qualification_id / "comments.json"
+            comments = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+            comments.append({"at": _utc(), "text": args.text})
+            path.write_text(json.dumps(comments, indent=2, ensure_ascii=False), encoding="utf-8")
+            return 0
+        if args.action == "setup":
+            target = results_root() / "setup-isolation.ps1"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(setup_script(), encoding="utf-8-sig")
+            _say(f"Setup script written: {target}\nReview it, then run it once in an elevated PowerShell:\n"
+                 f"  powershell -ExecutionPolicy Bypass -File \"{target}\"\nAfterwards: python -m reaper_ai.qualify isolation check")
+            return 0
+        result = isolation_check(AccountSandbox())
+        _say(json.dumps(result, indent=2))
+        return 0 if result["ok"] else EXIT["isolation"]
+    except QualificationError as exc:
+        _say(f"Error ({exc.kind}): {exc}")
+        return EXIT["isolation"] if exc.kind == "isolation" else EXIT["usage"] if exc.kind == "usage" else EXIT["INCONCLUSIVE"]
+    except (EOFError, KeyboardInterrupt):
+        _say("\nCancelled.")
+        return EXIT["aborted"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

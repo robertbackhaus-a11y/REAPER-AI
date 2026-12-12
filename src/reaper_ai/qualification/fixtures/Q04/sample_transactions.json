@@ -1,0 +1,5 @@
+[
+  {"category": "books", "amount": 20},
+  {"category": "books", "amount": -5},
+  {"category": "games", "amount": 12}
+]

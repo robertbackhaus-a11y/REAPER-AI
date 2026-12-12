@@ -417,7 +417,7 @@ class OllamaProvider:
     def decide(self, request: ModelRequest) -> ModelResponse:
         try:
             with httpx.Client(timeout=request.effective_timeout()) as client:
-                response = client.post(self.chat_url, json={
+                body = {
                     "model": request.model,
                     "messages": [
                         {"role": "system", "content": request.system},
@@ -425,7 +425,8 @@ class OllamaProvider:
                     ],
                     "format": "json", "stream": False, "think": False,
                     "options": self.model_options(request.options),
-                })
+                }
+                response = client.post(self.chat_url, json=body)
                 response.raise_for_status()
                 payload = response.json()
             message = payload["message"]
@@ -441,6 +442,8 @@ class OllamaProvider:
             raise
         info = {key: payload[key] for key in ("model", "done_reason", "total_duration", "load_duration",
                                               "prompt_eval_duration", "eval_duration") if key in payload}
+        # v1.2.5 request evidence: the non-confidential parameters actually sent (no messages, no credentials).
+        info["request"] = {key: body[key] for key in ("format", "stream", "think", "options")}
         return ModelResponse(
             provider=self.provider_id, model=request.model, decision=decision,
             input_tokens=_token_count(payload.get("prompt_eval_count")),
@@ -1413,8 +1416,8 @@ class OpenAICompatibleProvider:
         return content, "\n\n".join(dict.fromkeys(thinking))
 
     def decide(self, request: ModelRequest) -> ModelResponse:
-        payload = self._send("POST", "/chat/completions", request.effective_timeout(), "chat request",
-                             self.request_body(request))
+        body = self.request_body(request)
+        payload = self._send("POST", "/chat/completions", request.effective_timeout(), "chat request", body)
         usage = self._usage(payload)
         choices = payload.get("choices")
         choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
@@ -1447,6 +1450,8 @@ class OpenAICompatibleProvider:
         info = {key: payload[key] for key in ("model", "system_fingerprint") if key in payload}
         if finish:
             info["finish_reason"] = finish
+        # v1.2.5 request evidence: the non-confidential parameters actually sent (no messages, no credentials).
+        info["request"] = {key: value for key, value in body.items() if key not in ("model", "messages")}
         return ModelResponse(provider=self.provider_id, model=request.model, decision=decision, thinking=thinking,
                              info=info, **usage)
 

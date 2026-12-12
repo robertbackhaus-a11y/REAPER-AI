@@ -282,8 +282,9 @@ def ask_json(system: str, user: str) -> dict[str, Any]:
         metrics["provider_retries"] = 0
     usage = _record_usage(metrics, response.usage())
     cost = _record_call_end(metrics, call, "succeeded", duration_ms, usage, None)
+    # response_info: the provider's non-confidential response data and request evidence (v1.2.5), never messages.
     _emit_event("model_activity", status="completed", **call, duration_ms=duration_ms, **_usage_fields(usage),
-                **_cost_fields(cost))
+                **_cost_fields(cost), response_info=response.info)
     _after_paid_call(call)
     _remember_thinking(provider, response.thinking)
     return response.decision
