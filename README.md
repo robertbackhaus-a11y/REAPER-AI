@@ -106,6 +106,12 @@ REAPER-AI keeps its application data locally. Before installing an update, finis
 - For reproducible problems, open a [bug report](https://github.com/robertbackhaus-a11y/REAPER-AI/issues/new?title=Bug%3A%20).
 - Do not report security vulnerabilities in public issues. Follow [SECURITY.md](SECURITY.md).
 
+## License
+
+REAPER-AI is distributed under the [REAPER-AI Proprietary End-User License
+Agreement](LICENSE.md). Third-party components included with a release remain
+subject to their respective license terms.
+
 For the product background, visit the [REAPER-AI project page](https://www.okami.de/projekte/reaper-ai-from-a-local-chat-interface-to-an-autonomous-coding-agent/).
 
 This repository is limited to public release artifacts and product documentation. It intentionally contains no application source code, build scripts, test fixtures, or development history.
