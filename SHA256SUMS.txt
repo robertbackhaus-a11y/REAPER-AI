@@ -1,1 +1,1 @@
-53774a3dd1bb1f7cbbd27920d8009acb2e2314a35da807f7e971becbbde2adc2  REAPER-AI-Setup-v2.0.0.exe
+6c0eee75c7aaa56c4b90e2fdfb1d5726d4ba6e9cee0a4c4984aab1d1c9687e27  REAPER-AI-Setup-v2.1.0.exe

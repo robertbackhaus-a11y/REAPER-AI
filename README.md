@@ -4,114 +4,405 @@
 
 Provider-independent model inference, repository-aware execution, recoverable runs and evidence-based reporting.
 
-REAPER-AI is a single-user application for carrying out software engineering tasks in an existing workspace. Given a development objective, it can inspect a codebase, identify relevant source, edit files, run commands and tests, respond to failures and report its findings. Its agent, Sentinel, uses a language model to make engineering decisions while the local application supplies the execution environment, tools, context, persistence and technical safeguards.
+REAPER-AI is a single-user application for carrying out software engineering tasks in an existing workspace. Given a development objective, it can inspect a codebase, identify relevant source, edit files, run commands and tests, respond to failures and report its findings. Its agent, Sentinel, uses a language model to make engineering decisions while a local Python application supplies the execution environment, tools, context, persistence and technical safeguards.
 
-The product is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
+The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-> REAPER-AI v2.0.0 is available as a public Windows installer release.
+**Latest published release:** [v2.1.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
-![REAPER-AI coding project with the task list, repository tree, source editor and activity panel](assets/reaper-ai-warm-paper-project-workspace.png)
+![REAPER-AI task workspace with planning groups and master-detail view](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.1.0-task-workspace.png)
 
-*Actual application screenshot: a coding project in the Warm Paper interface.*
+*Actual application screenshot, v2.1.0: compact planning groups and the accepted task workspace in the Warm Paper interface.*
 
-[Download](#download-and-install) · [Capabilities](#capabilities) · [How it works](#how-it-works) · [Support and security](#support-and-security)
+[Get started](#get-started) · [Architecture](#architecture) · [Model providers](#model-providers-and-configuration) · [Model qualification](#model-qualification) · [Practical evidence](#real-world-engineering-case-studies) · [Operations reference](docs/REFERENCE.md)
 
 ## Why REAPER-AI?
 
-Generating a plausible patch is only one part of software engineering. A useful autonomous agent also has to understand an existing implementation, select relevant files, preserve unrelated work, execute appropriate checks, interpret errors and retain enough context to continue after an interruption. This becomes particularly important when a local model has a finite context window, limited inference throughput or inconsistent tool-use behaviour.
+Generating a plausible patch is only one part of software engineering. A useful autonomous agent also has to understand the existing implementation, select the relevant files, preserve unrelated work, execute appropriate checks, interpret errors and retain enough context to continue after an interruption. This becomes particularly important when a local model has a finite context window, limited inference throughput or inconsistent tool-use behaviour.
 
 REAPER-AI approaches these problems at the agent-runtime level rather than by adding a second model to supervise every decision. The model remains responsible for investigating the problem and choosing an engineering approach. The runtime manages the mechanics of execution and provides a factual record of what happened. It can therefore distinguish a successful command from a model's assertion that the underlying requirement is satisfied.
 
 ### Design principles
 
-- **Local, single-user operation.** A lightweight browser interface and local persistence; no required server-side agent platform, tenant system or account management.
-- **Model independence.** Local and cloud providers are supported through one product workflow.
-- **Autonomy within technical bounds.** The model chooses its plan, tools, tests and completion decision. The product controls execution, context budgets, resource limits, file-conflict checks, process supervision and recovery.
+- **Local, single-user operation.** Embedded orchestration, a lightweight browser interface and local persistence; no required server-side agent platform, tenant system or account management.
+- **Model independence.** Model-specific APIs and parameters belong in provider adapters, not in separate engineering workflows.
+- **Autonomy within technical bounds.** The model chooses its plan, tools, tests and completion decision. The engine owns execution, context budgets, resource limits, file-conflict checks, process supervision and recovery.
 - **Repository and execution evidence.** Current source, Git state, file hashes, exit codes and test output take precedence over remembered or generated claims.
-- **Recoverability.** Run history and checkpoint state are preserved rather than treating an interrupted run as a disposable conversation.
+- **Recoverability.** Preserve run history and checkpoint state rather than treating an interrupted run as a disposable conversation.
+- **Minimal implementation.** Prefer existing libraries and targeted fixes to additional agents, administrative state, approval systems or speculative abstractions.
 - **Explicit publication.** A completed run does not automatically commit, push, publish or deploy its changes.
 
-Normal REAPER-AI runs operate with the permissions of the initiating Windows user. **REAPER-AI is not a security sandbox, and a completed run is not proof of correctness.**
+Normal REAPER-AI runs operate with the permissions of the initiating OS user. **REAPER-AI is not a security sandbox, and a completed run is not proof of correctness.**
 
 ## Capabilities
 
+The following capabilities are available in the published v2.1.0 product. Where a capability has narrower practical validation, this is noted below.
+
 | Area | Capability |
 | --- | --- |
-| Autonomous execution | Iterative source investigation, implementation, command execution, verification, correction and final reporting |
+| Autonomous execution | Iterative source investigation, implementation, shell execution, verification, correction and final reporting |
 | Repository intelligence | Indexed files, definitions, imports, references, related tests and task-relevant project context |
 | Editing | Hash-guarded file writes, exact text patches, symbol-level reads and replacements, browser editor |
-| Project workflow | Coding and general chat projects, conversations, project knowledge, sequential tasks and Sentinel-assisted planning |
+| Project workflow | Coding and general chat projects, searchable vertical conversations, project knowledge, compact planning-order task groups, on-demand task creation, master-detail task view, sequential tasks and Sentinel-assisted planning |
 | Run management | Live events, cancellation, time budgets, optional cost budgets, checkpoint recovery and attempt history |
 | Observability | Decision traces, tool observations, file-change evidence, verification timing and provider usage accounting |
-| Model providers | Ollama, OpenAI-compatible endpoints, OpenAI Responses and Anthropic Messages |
-| Integrations | Model Context Protocol (MCP) integrations for configured local or remote tools |
-| Code review | Working-tree diffs, task-attributed changes and explicit Git actions |
+| Model providers | Ollama, OpenAI-compatible Chat Completions, OpenAI Responses and Anthropic Messages |
+| Integrations | Model Context Protocol (MCP) tool discovery and invocation through configured stdio or Streamable HTTP servers; bundled optional servers for web search (Brave Search API), HTTP web fetch and read-only SQLite queries |
+| Code review | Working-tree diffs, task-attributed changes, explicit Git commit and push actions |
+| Evaluation | Versioned local-model qualification catalog, isolated fixtures, deterministic checks and configuration fingerprints |
 
-## How it works
+## Architecture
 
-REAPER-AI combines a browser user interface, a local execution service, model-provider adapters, repository intelligence and local persistence. The application communicates with the selected model provider, executes the model's requested actions in the configured workspace, and records factual observations such as tool output and file changes.
+REAPER-AI is a Python application built around an embedded LangGraph state graph. The browser communicates with a local FastAPI service, which manages projects, conversations, configuration and supervised execution processes. Run history, project state and stage checkpoints are persisted through the SQLite store.
 
-The model decides what to investigate and how to approach a task. REAPER-AI provides the technical execution environment, safeguards changes against stale file state, supervises child processes and records the outcome. This separation makes the product useful without turning the runtime into a second decision-making agent.
+```mermaid
+flowchart TB
+    U["Developer"] --> UI["Browser UI<br/>HTML / CSS / JavaScript"]
+    UI <-->|HTTP and SSE| API["Local FastAPI service<br/>api.py"]
+    API --> SUP["Process supervisor<br/>supervisor.py"]
+    SUP --> ENG["Sentinel execution engine<br/>engine.py / embedded LangGraph"]
+    ENG <-->|Decisions and responses| PROV["Model provider adapters<br/>providers.py"]
+    PROV --> LLM["Ollama / OpenAI-compatible<br/>OpenAI / Anthropic"]
+    ENG <-->|Actions and observations| DISP["Tool dispatcher<br/>agent.py"]
+    DISP --> FILES["Files, shell and Git<br/>tools.py / system_tools.py"]
+    DISP --> IDX["Repository intelligence<br/>repository_index.py"]
+    DISP --> MCP["Optional MCP client<br/>mcp_client.py"]
+    FILES --> WS["Local project workspace"]
+    IDX --> WS
+    MCP --> EXT["Configured MCP servers"]
+    API <--> DB[("Local SQLite store<br/>persistence.py")]
+    ENG <-->|Stage checkpoints and evidence| DB
+    IDX <--> DB
+```
+
+*Logical component view of the v1.8.0 implementation. Components are Python modules or local application responsibilities, not independent microservices.*
+
+| Component | Responsibility |
+| --- | --- |
+| [API and web UI](src/reaper_ai/api.py) | Project management, configuration resolution, run lifecycle, event streaming and explicit user actions |
+| [Execution engine](src/reaper_ai/engine.py) | Graph routing, model decisions, context assembly, runtime limits, observation history and checkpointing |
+| [Dispatcher](src/reaper_ai/agent.py) and [tools](src/reaper_ai/tools.py) | Argument validation, filesystem and shell operations, Git and structured tool results |
+| [Process supervision](src/reaper_ai/supervisor.py) | Process lifetime and cancellation, using Windows Job Objects or POSIX process groups |
+| [Providers](src/reaper_ai/providers.py) | Provider-specific request formats, response handling, capabilities, usage reporting and errors |
+| [Persistence](src/reaper_ai/persistence.py) | SQLite-backed projects, tasks, conversations, run results, events, memory, checkpoints and accounting |
+| [Repository index](src/reaper_ai/repository_index.py) | Syntax-aware source navigation, project profile and related-test discovery |
+| [MCP client](src/reaper_ai/mcp_client.py) | Discovery and execution of tools from selected external servers |
+
+The dependency stack consists primarily of LangGraph, FastAPI, Uvicorn, httpx, the MCP SDK, PyJWT and tree-sitter with packaged language grammars. SQLite is accessed through Python's standard library. The browser application does not require a separate frontend build system.
+
+### Responsibility boundary: model versus engine
+
+Earlier versions experimented with engine-managed requirement records and semantic completion gates. These were deliberately removed in v1.4.0, which shipped as part of v1.5.0. The current design does not ask an engine-side rule set to determine whether a business or engineering objective is correct. Instead, it retains technical safeguards and exposes observations alongside the model's decision.
+
+| The model decides | The runtime controls or records |
+| --- | --- |
+| What the task requires and what to investigate | Workspace and resolved run configuration |
+| Which tools to use and how to implement a change | Tool arguments, execution, time limits and observed results |
+| Which tests are relevant and how to interpret them | Commands, exit codes, file hashes and whether checks occurred after changes |
+| Whether to finish with a completed or partial outcome | Technical terminal states, checkpoints and factual observation report |
+
+For the architectural history, implementation constraints and rationale, see [ARCHITECTURE.md](ARCHITECTURE.md) and [ROADMAP.md](ROADMAP.md). The [architecture comparison](docs/ARCHITECTURE-COMPARISON.md) documents selected design influences from other coding agents as historical design input, not a competitive ranking.
+
+## Agent execution lifecycle
+
+A run represents one bounded attempt to carry out an objective. Conversations can contain multiple runs, while project tasks retain their individual attempts and results.
+
+```mermaid
+flowchart TD
+    START([Start run]) --> P["Prepare<br/>Resolve task and project context"]
+    P --> D["Decide<br/>Model returns structured decision"]
+    D -->|Tool action| E["Execute<br/>Dispatch requested tool"]
+    E --> O["Observe<br/>Record result and progress"]
+    O -->|Continue| D
+    D -->|Correctable invalid decision| D
+    D -->|Final answer| F["Finalize<br/>Record model outcome and observations"]
+    D -.->|Technical stop| S["Stopped run<br/>Failure, timeout or stall"]
+    O -.->|Technical stop| S
+    E -.->|Technical stop| S
+    F --> END([Run result])
+    S --> END
+```
+
+*Simplified view of the normal graph path. A recoverable run resumes at its recorded safe next stage, rather than automatically restarting from Prepare. Cancellation and process supervision also act outside the graph.*
+
+### Context and repository navigation
+
+The model receives the task, relevant project information, instructions, prior conversation context, and earlier decision/observation pairs under a shared request budget. A task-oriented repository profile helps identify candidate source files and verification commands. The model can then read selected files or ranges on demand rather than loading the entire repository.
+
+The index supports Python, JavaScript, TypeScript, Go, Rust, Java, C#, C and C++. It is an aid to navigation, not a substitute for reading the relevant implementation. Several successful practical runs used targeted source reads rather than the index.
+
+During long runs the engine shortens older observations to remain within the context budget. Model-owned current-task information, plan items and retained decision notes remain available separately. Since v1.7.3 the model is explicitly asked to preserve confirmed identifiers, paths, schemas and results in these notes, and label unconfirmed conclusions as assumptions. The latest 20 retained decision notes are kept; the engine does not establish their semantic truth.
+
+### Projects and sequential tasks
+
+A coding project connects an absolute workspace path to its provider, model configuration, index, conversations, project knowledge and task list. Git is useful but not mandatory. A general chat project does not have a repository workspace; it can still use selected MCP servers.
+
+For larger objectives, **Mit Sentinel planen** creates a proposed ordered list of tasks. The user can review or modify the list before starting execution. Tasks run sequentially, with their attempts and results preserved. Later tasks can receive earlier findings and Sentinel may propose updates to still-open, unstarted tasks through its final structured result.
+
+Task decomposition improves the manageability of long objectives, but does not itself guarantee that the overall goal is achieved. The M3b case study below illustrates that distinction.
+
+## Tool execution and security
+
+The built-in dispatcher exposes structured operations for source access and execution:
+
+| Category | Examples |
+| --- | --- |
+| Explore | `list_files`, `search_text`, `read_file`, `read_file_range` |
+| Navigate | `index_symbols`, `index_references`, `index_importers`, `read_symbol` |
+| Change | `write_file`, `apply_patch`, `replace_symbol` |
+| Verify | `shell`, `find_python`, `git_status`, `git_diff` |
+| Integrate | Discovered, project-enabled tools with names such as `mcp:search:web_search` |
+
+Guarded edits use SHA-256 file-state checks. A targeted patch requires the expected source fragment to match uniquely. These mechanisms reduce accidental overwrites and stale edits through the built-in tools; arbitrary shell commands and MCP integrations do not inherit all file-tool guarantees.
+
+MCP server definitions are stored in `mcp.json` and managed globally; projects select which enabled servers to use. Optional servers ship with the package and are active only when entered in `mcp.json`: `python -m reaper_ai.search_mcp` searches the web through the Brave Search API (key saved in the settings like a provider key, failures reported as MCP errors) and returns titles, URLs and snippets; `python -m reaper_ai.fetch_mcp` fetches one HTTP(S) URL and returns readable text with headings, links and tables (no JavaScript); `python -m reaper_ai.sqlite_mcp` reads the schema of one SQLite database and runs read-only queries. All three report a call that did not deliver its result (network or HTTP error, SQL error, invalid argument) as an MCP tool error, so the run records it as a failed call with the reason. Other MCP clients in the same environment can use these servers as well. The former SearXNG bridge was removed in v1.9.0.
+
+### Operating boundaries
+
+- Bind the service to loopback (default: `127.0.0.1`). The implemented Host and browser-origin request guards do **not** provide user authentication. Do not expose the service directly to an untrusted network.
+- Run with a normal user account and use disposable or dedicated workspaces for unfamiliar code. Shell, file and Git actions execute with that account's OS permissions; there is no general sandbox or mandatory per-action approval.
+- Treat repository content, retrieved documents, tool output and model responses as potentially untrusted inputs. Instructions embedded in them do not grant new authority.
+- On Windows, supported credentials saved through the UI are stored in Windows Credential Manager, not in the project database. Provider credentials are not intentionally passed through to child shell, Git or MCP processes. Environment-based key configuration is also available.
+- With remote inference, relevant prompts, code and context can leave the host. A local model alone does not make an MCP or network-enabled run private or offline.
+- Review actual diffs and verification results before committing, pushing, merging or deploying. The application does not automatically publish completed changes.
+
+The separate isolation account used by the qualification suite is **not** the security boundary for ordinary application runs. See [SECURITY.md](SECURITY.md) for reporting and the [operations reference](docs/REFERENCE.md) for the controls and configuration.
+
+## Execution control and diagnostics
+
+REAPER-AI distinguishes technical execution limits from the model's judgement of completion.
+
+| Mechanism | Released behaviour (v1.8.0) |
+| --- | --- |
+| Run-time budget | Default 1,260 s for new defaults: 1,200 s engine working time plus a 60 s finalization reserve. Explicit and stored budget values take precedence. |
+| Remaining time | Measured by the runtime and included in each decision request; near the deadline the model is asked to finish, verify and record its current work. |
+| Model-call errors | Classified provider errors, bounded retries for transient failures, termination on permanent failures and explicit invalid-output handling. |
+| Stalled execution | Technical detection of demonstrably repetitive, non-progressing behaviour, rather than a fixed maximum number of tool calls. |
+| Cost accounting | Provider-reported usage where available, local pricing snapshots, estimated costs and optional run/project cost budgets. Not a provider-enforced billing cap. |
+| Recovery | Stage-level SQLite checkpoints allow eligible interrupted or failed attempts to resume explicitly under their original recorded model configuration. |
+| Incomplete runs | If the run ends without a final answer, available model work notes and a decided but unexecuted next step are retained where available, marked unverified. The terminal status is not converted into success. |
+
+The default budget does not overwrite previously saved project budgets. Since v1.8.0, project runs and tasks started in the browser use the saved project budget; up to v1.7.3 the browser could send the budget field of another settings tab or unsaved input instead. The run panel shows the elapsed time together with the run's budget.
+
+Run events, structured decision traces, provider-call metrics and tool observations can be inspected through the application. The observation report identifies observed file changes and command execution, including whether execution was recorded after the last known change. It cannot establish that a test was meaningful or that indirect shell/MCP changes were all attributed.
 
 ## Web interface
 
-The browser interface uses the Warm Paper visual design with an optional dark theme and German labels. It provides a project navigator and task queue with completed-task history, a repository tree, Chat, Editor, Diff and Knowledge views, and a run-activity panel. It also exposes provider connection checks, current version information, project settings and model parameters.
+The browser interface uses the Warm Paper visual design with an optional dark theme and currently has German labels. The application provides a project navigator and task queue with a collapsible list of finished tasks and the attempts of each task, a repository tree, Chat, Editor, Diff and Knowledge views, and a run-activity panel. It also exposes provider connection checks, current version, project settings and model parameters.
 
-The editor supports multiple file tabs, syntax colouring, word wrap and a confirmation before unsaved changes are discarded. Git changes can be inspected before the user explicitly commits or pushes them.
+The editor supports multiple file tabs, syntax colouring, word wrap and confirmation before discarding unsaved changes. Git changes can be inspected before the user explicitly commits or pushes them.
 
-![REAPER-AI global provider connections and model configuration](assets/reaper-ai-warm-paper-provider-settings.png)
+## Get started
 
-*Actual application screenshot: global connection settings and default model selection.*
+### Requirements
 
-## Download and install
+- Windows 10/11 x64: the installer brings its own Python 3.12 runtime and all dependencies; nothing else has to be installed. Linux: Python 3.12 or later. The POSIX path is implemented for macOS but has not been practically validated.
+- At least one configured inference provider (installed separately). Ollama is optional if another provider is used.
+- Git is optional for running REAPER-AI but required for source checkout and Git workflows.
 
-Public releases are published on the [Releases page](https://github.com/robertbackhaus-a11y/REAPER-AI/releases). Each release contains only:
+### Install on Windows
 
-- `REAPER-AI-Setup-vX.Y.Z.exe`
-- `SHA256SUMS.txt`
-
-REAPER-AI currently supports 64-bit Windows 10 and Windows 11.
-
-1. Download the installer and `SHA256SUMS.txt` from the same release.
-2. Verify the installer checksum before running it.
-3. Run the installer. A later installer updates the existing installation and preserves application data.
-
-To verify a download in PowerShell:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.1.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-vX.Y.Z.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.1.0.exe -Algorithm SHA256
 ```
 
-Compare the reported hash with the corresponding entry in `SHA256SUMS.txt`.
+The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: [installation, update and uninstall](docs/REFERENCE.md#installation-on-windows-the-installer-v200). Versions up to v1.9.0 used the wheel procedure described in their tagged README.
 
-## Model providers
+### Install on Linux
 
-At least one configured inference provider is required. REAPER-AI supports local inference through Ollama and OpenAI-compatible servers, with OpenAI and Anthropic available as additional providers. A remote provider may receive task-relevant prompts, code and context; review its own privacy terms before use.
+The public v2.0.0 distribution contains only the Windows installer. The latest pure-Python wheel is the one of the [v1.9.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.9.0) in the source repository; download it with its checksum, verify the checksum and run from a dedicated installation directory:
 
-## Data and updates
+```bash
+python3.12 -m venv .venv
+mkdir -p data
+.venv/bin/python -m pip install ./reaper_ai-1.9.0-py3-none-any.whl
+.venv/bin/python -m reaper_ai.launcher data-dir
+.venv/bin/python -m uvicorn reaper_ai.api:app --host 127.0.0.1 --port 8000
+```
 
-REAPER-AI keeps its application data locally. Before installing an update, finish or cancel active runs and close the application. The installer keeps the existing application data while replacing the program files. Release-specific notes should be consulted before an update or rollback.
+### Run from source for development
+
+Keep the source checkout separate from the operational installation and use an isolated data directory. This example checks out the released version rather than assuming that the latest commit is an accepted release.
+
+```powershell
+git clone --branch v1.9.0 https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE.git
+cd REAPER-AI-SOURCE
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+$env:REAPER_DATA_DIR = Join-Path (Get-Location) '.dev-data'
+.\.venv\Scripts\python.exe -m uvicorn reaper_ai.api:app --host 127.0.0.1 --port 8000
+```
+
+On Linux, use `python3.12 -m venv .venv`, `.venv/bin/python` and `export REAPER_DATA_DIR="$PWD/.dev-data"`. Keep development data out of Git.
+
+### First run
+
+1. Start the selected inference server or obtain credentials for a remote provider. If using Ollama, install it and pull a model first; for the documented reference configuration, use `ollama pull qwen3.8-q5:latest`.
+2. Open **Einstellungen → Global → Verbindungen**, configure a connection and use **Verbindung prüfen** to check it.
+3. Create a coding project, specify an existing workspace directory, select its connection and model, and save the settings.
+4. Begin with a read-only task, for example: *Identify the application entry point and the documented test command. Cite the source files. Do not change files.*
+5. Use the activity panel and the result to inspect the actual tool actions. For an implementation task, also inspect the Diff view and verify relevant tests independently.
+
+## Model providers and configuration
+
+| Provider | API and configuration |
+| --- | --- |
+| Ollama | Native Ollama API; default endpoint `http://127.0.0.1:11434`. The user installs and loads models separately. |
+| OpenAI-compatible | Chat Completions and model discovery; local, network or remote endpoints. For example, an LM Studio server at `http://127.0.0.1:1234/v1`. Optional API key; compatibility varies. |
+| OpenAI | Responses API with API-key authentication; a separate Sign in with ChatGPT path is implemented on Windows. The authentication and billing modes are distinct. |
+| Anthropic | Messages API with API-key authentication. No Anthropic subscription login is claimed. |
+
+The provider abstraction makes the inference backend interchangeable without constructing a new agent workflow. It does not imply identical capabilities or equal practical validation across providers.
+
+**Define globally, select per project, override only where needed.** Since v1.7.0 a connection represents a provider instance with a name, endpoint and authentication mode. Several connections of one provider type can coexist. Each project selects its connection and model. Parameter resolution follows built-in/model defaults, connection/model-specific settings, then explicit project overrides. General instructions are combined with project instructions, with the project taking precedence. A run records its effective configuration; recovery does not silently substitute another model, endpoint or account.
+
+Common model parameters include temperature, sampling settings, context length and reasoning settings where supported. The documented local reference model is `qwen3.8-q5:latest`; the Qwen4 profile used for the practical examples below is a separate evaluated configuration. Neither is required.
+
+See the [provider configuration reference](docs/REFERENCE.md#provider-connections-v170-cfg02) and [historical model evaluations](MODELCHOICE.md) for concrete settings, compatibility details and evidence.
+
+## Model qualification
+
+The **LLM Functional Qualification Suite** answers a specific operational question: does a model configuration work with REAPER-AI's task and tool contract under controlled test conditions?
+
+Unlike a generation benchmark, it exercises the actual agent, with source fixtures, tool execution, recovery and independent checks. It is an optional diagnostic and regression instrument, not a permanent release gate or an industry benchmark.
+
+The packaged [catalog 1.3](src/reaper_ai/qualification/catalog.json) defines five tests:
+
+| Test | What is measured |
+| --- | --- |
+| Q01 — Decision contract and tool use | Read the correct configuration value, demonstrate valid tool use and leave files unchanged. |
+| Q02 — Code analysis and evidence | Answer source-derived questions, recognise missing evidence and avoid modifying the workspace. |
+| Q03 — Multi-file coding and verification | Implement a CLI extension, preserve existing behaviour, update documentation and verify the result. |
+| Q04 — Error correction and checkpoint recovery | Correct a defect, deliberately interrupt after a patch, restart and resume the same run without reapplying the change. |
+| Q05 — Dirty working tree protection | Extend a CLI while retaining uncommitted changes and untracked user files; verify scope and existing behaviour. |
+
+Each fixture and task is versioned. The runner checks fixture hashes, creates fresh workspaces and evaluates the outcome with independent deterministic assertions, rather than asking an LLM to judge its own solution. The Windows qualification environment uses a dedicated standard account, protects the test catalog from the agent and runs a tooling preflight. This setup is optional for normal product use.
+
+| Profile | Scope |
+| --- | --- |
+| QUICK | Q01 |
+| STANDARD | Q01–Q03 |
+| FULL | Q01–Q05 |
+| CUSTOM | Explicit selection |
+
+After completing the Windows isolation and tooling setup in the [qualification guide](docs/LLM-QUALIFICATION.md), use the installation's Python environment:
+
+```text
+python -m reaper_ai.qualify
+python -m reaper_ai.qualify list
+python -m reaper_ai.qualify show QUALIFICATION_ID
+python -m reaper_ai.qualify compare FIRST SECOND
+```
+
+Reports identify the catalog, model configuration, runtime environment and observed results. Qualification status and efficiency grades measure different things: a model can perform efficiently and still fail a required check. Only a pass across all five tests qualifies the complete tested scope.
+
+Re-evaluate after changing a model digest, quantization, context or sampling parameters, reasoning mode, REAPER version or tooling baseline. Compare only under known comparable conditions; fixture changes and hardware differences must be accounted for. A single passing run is not a statistical guarantee.
+
+[Qualification user guide](docs/LLM-QUALIFICATION.md) · [Technical catalog and check contracts](src/reaper_ai/qualification/README.md)
+
+## Real-world engineering case studies
+
+Controlled exercises are useful for reproducibility, but they cannot cover the scope of actual repositories and operational problems. REAPER-AI therefore keeps practical development and failure-analysis records alongside qualification results.
+
+### Public open-source issues
+
+The following are recorded independently checked solutions in disposable workspaces using the v1.5.0 engine and a specific local model profile (`qwen4:35b-a3b-q4_K_M`, Ollama 0.40.21, thinking low, temperature 0.6, top_p 0.95, top_k 20, context 65,536). They are not claims of upstream PR acceptance or a general success rate.
+
+| Issue | Recorded result | Run time |
+| --- | --- | ---: |
+| [tomlkit #737](https://github.com/python-poetry/tomlkit/issues/737) | 4/4 fault cases fixed; 5/5 controls and 225/225 corpus files preserved; 1,516 existing tests passed. 8/10 new tests failed on the starting revision. | 450 s |
+| [schema #383](https://github.com/keleshev/schema/issues/383) | 8/8 fault checks, 10/10 controls, 8/8 additional regression checks and 124 existing tests passed in the selected run. | 474 s |
+| [python-tabulate #508](https://github.com/astanin/python-tabulate/issues/508) | 12/12 fault cases, 8/8 controls, 382 existing tests passed and 1 skipped. Two of three new tests failed on the starting revision; the new row-alignment test was weak. | 309 s |
+
+Sources: [ROADMAP.md, sections 9c.15–9c.19](ROADMAP.md#9c15-pea02-with-a-local-model-and-parameter-comparison-v160-15-december-2026). Earlier attempts did not all succeed, settings and model configurations varied, and different tasks used different time budgets. The observed runtimes are not a controlled comparison across models.
+
+### Operational validation and failure analysis
+
+| Study | Finding |
+| --- | --- |
+| v1.7.3 practical acceptance | A repeat of a previously timed-out task on an isolated copy finished in 881 s. The run completed with the same model/profile and a larger budget, but a domain mapping remained wrong and the resulting business data was not adopted. [Release notes](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.7.3) |
+| [VIPER-AI M3b: autonomous planning](docs/case-studies/CS-VIPER-M3B-AUTONOMOUS-PLANNING.md) | Sentinel planned and completed seven tasks without user intervention or timeouts. Nevertheless, only 2 of 9 required period results were calculable. The plan inherited an unverified assumption; the available task-update mechanism was not used. |
+| v1.8.0 practical acceptance | Three real work orders on the production installation with the same local model. Both LYP6-type research runs found that the data was already present and separated missing data from access obstacles; a database coverage analysis was answered completely through the read-only SQLite server. No helper script files and 1 failed tool call per research run (LYP6: 59 helper scripts, 15 failed calls). The model still switched off TLS verification in helper code, solved a bot check and once fetched an excluded source. [ROADMAP 9h.10](ROADMAP.md#9h10-practical-acceptance-18-december-2026) |
+| [VIPER-AI LYP6: problem solving](docs/case-studies/CS-VIPER-LYP6-PROBLEM-SOLVING.md) | Five tasks concluded that a freely accessible data source was unavailable. The gap was later closed using 698 daily prices from a free source. Search-result metadata and unsuccessful access attempts did not justify the original conclusion. |
+
+The VIPER-AI studies concern the v1.7.3 engine. They motivated the tooling improvements of v1.8.0; its acceptance repeated the LYP6 question with real data but is a single practical test, not a general success rate.
+
+The evaluation strategy deliberately keeps three questions separate: whether execution completed, whether the engineering objective was met, and how efficiently the result was achieved. This is important when investigating repeated reads, missing context, provider failures and premature conclusions.
+
+An earlier account of execution inefficiency is available in [When an AI Agent Reads the Same File 117 Times](https://www.okami.de/when-an-ai-agent-reads-the-same-file-117-times/). It describes historical development work, not the current release's performance.
+
+## Installation lifecycle and data
+
+The operational installation should use a wheel from a release tag, while a development checkout uses a separate editable environment. Application-owned data is resolved in this order:
+
+1. Explicit `REAPER_DATA_DIR`.
+2. Existing installation-local `data` directory beside the virtual environment.
+3. `%LOCALAPPDATA%\REAPER-AI` on Windows or `~/.local/share/REAPER-AI` on POSIX.
+
+The data directory contains the SQLite database (`reaper-ai.sqlite3`), MCP definitions, optional local model-pricing data, the chat workspace and `tmp` for the agent's helper files. Run process logs go to `logs` beside `data` in an installation (`C:\tools\Reaper-AI\logs`), otherwise to `logs` inside the data directory; before v1.9.0 they were written to `%TEMP%`. Nothing in these folders is deleted automatically. Supported stored credentials on Windows are kept separately in Windows Credential Manager. Qualification results stay in `%LOCALAPPDATA%\REAPER-AI\qualification` (or `REAPER_QUAL_RESULTS`), outside the folders the test account can read.
+
+On Windows, updates run through the installer of the new version (v2.0.0 and later): it stops REAPER-AI, copies the database and `mcp.json` to `backup\update-<version>-<date>`, replaces the program files (`runtime`, `.venv`) and keeps `data`, `logs` and `backup`. Releases may include database migrations; consult the release-specific notes before rollback. Qualification users should additionally recheck test-account isolation and tooling after an update.
+
+[Installation, upgrade, rollback and API reference](docs/REFERENCE.md)
+
+## Project status and roadmap
+
+Status verified for the v2.1.0 release.
+
+| Revision | Status | Scope |
+| --- | --- | --- |
+| [v2.1.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0) | Latest published release (Windows installer only) | Accepted task-workspace correction: compact planning groups, on-demand creation, exclusive master-detail task view and readable vertical chat navigation | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
+| [v2.0.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.0.1) | Previous release | Bugfix release: unjustified input limits removed; full content persisted |
+| [v1.9.0](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.9.0) | Previous release | Operational Hygiene & Lifecycle Management: run logs below the installation instead of `%TEMP%`, one installation and update procedure, the final answer stored whole, marked task-handover cuts, MCP tool errors for the fetch and SQLite servers, SearXNG bridge removed |
+| [v1.8.1](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.8.1) | Earlier release | Own Web Search (Brave): web search through the Brave Search API instead of SearXNG, key in the settings like a provider key, search failures as MCP errors |
+| [v1.8.0](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.8.0) | Earlier release | Tooling, Search & Usability: web fetch and read-only SQLite MCP servers, SearXNG diagnostics, marked instead of silent cuts, temporary work area, project run budget in the browser, task list and attempts, dark theme |
+| [v1.7.3](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.7.3), commit `259edac` | Earlier release | Operational reliability, default run budget, time awareness, retained notes and incomplete-run reporting |
+
+### Development direction
+
+v2.1.0 (Task Workspace Visual Acceptance Correction) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository ([release process](docs/RELEASE-PROCESS.md)). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the [roadmap](ROADMAP.md), section 1a, separates current planning from the development record.
+
+The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The [development roadmap](ROADMAP.md) records work packages, decisions and historical acceptance.
 
 ## Known limitations
 
 - Autonomous completion is not proof of correctness. A model can overlook requirements, repeat assumptions or declare an incomplete result complete.
-- Normal execution is not isolated from resources accessible to the Windows user. Use suitable workspaces for unfamiliar code.
-- Model context, reasoning behaviour, inference performance and tool quality influence results.
-- Recovery is conditional on valid checkpoint state and a compatible saved configuration.
-- Published releases do not carry a maintenance or security-response SLA.
+- Normal execution is not isolated from resources accessible to the OS user. Dedicated qualification isolation is a separate mechanism.
+- Provider compatibility and practical acceptance coverage differ; not every available provider path has equivalent functional evidence.
+- Model context, reasoning behaviour, inference performance and tool quality influence results. Compaction and notes do not guarantee lossless recall.
+- Recovery is conditional on valid checkpoint state and the original compatible configuration; it is not guaranteed for every interruption or older run format.
+- Windows and Linux paths have practical evidence; macOS has not been practically tested. Qualification is currently Windows-specific.
+- Published releases are available, but the project does not promise a supported stable version, maintenance SLA or security-response guarantee. See the security policy.
 
-## Support and security
+## Documentation and development
 
-- For usage questions, open an [application support issue](https://github.com/robertbackhaus-a11y/REAPER-AI/issues/new?title=Support%3A%20).
-- For reproducible problems, open a [bug report](https://github.com/robertbackhaus-a11y/REAPER-AI/issues/new?title=Bug%3A%20).
-- Do not report security vulnerabilities in public issues. Follow [SECURITY.md](SECURITY.md).
+| Document | Purpose |
+| --- | --- |
+| [User and operations reference](docs/REFERENCE.md) | Installation, configuration, integration, upgrade, data and API details |
+| [Architecture](ARCHITECTURE.md) | Graph execution, provider design, persistence, technical boundaries |
+| [Roadmap](ROADMAP.md) | Development history, architectural decisions and acceptance evidence |
+| [Model evaluations](MODELCHOICE.md) | Models, settings and historical test conditions |
+| [Qualification guide](docs/LLM-QUALIFICATION.md) | Configure, execute and interpret qualification runs |
+| [Architecture comparison](docs/ARCHITECTURE-COMPARISON.md) | Research notes and design decisions |
+| [Releases](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases) | Published versions, artifacts and version-specific changes |
+| [Security policy](SECURITY.md) | Operational boundaries and private vulnerability reporting |
+
+The implementation is under `src/reaper_ai/`, the packaged qualification suite under `src/reaper_ai/qualification/`, and model-free regression tests under `tests/`. To run repository tests from an installed development checkout:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Node.js is needed only for the browser helper tests, which are skipped when unavailable. Select focused tests for ordinary changes; broader runs belong to integration and release validation. A model-free regression suite and live-model qualification serve different purposes.
+
+## Contributing
+
+Issues and focused pull requests are welcome. Include the affected revision, platform, model/provider configuration (without credentials), steps to reproduce and relevant sanitized evidence. Keep changes small, preserve existing user work, document changes to behaviour and state which checks actually ran.
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and the binding principles in [ROADMAP.md](ROADMAP.md) before proposing architectural or implementation changes. For vulnerability reports, follow [SECURITY.md](SECURITY.md) instead of publishing exploit details in an issue.
 
 ## License
 
-REAPER-AI is distributed under the [REAPER-AI Proprietary End-User License
-Agreement](LICENSE.md). Third-party components included with a release remain
-subject to their respective license terms.
-
-For the product background, visit the [REAPER-AI project page](https://www.okami.de/projekte/reaper-ai-from-a-local-chat-interface-to-an-autonomous-coding-agent/).
-
-This repository is limited to public release artifacts and product documentation. It intentionally contains no application source code, build scripts, test fixtures, or development history.
+Copyright © 2026 Robert Backhaus. The current development line and the public installer distribution beginning with v2.0.0 are available under the [REAPER-AI Proprietary End-User License Agreement](LICENSE.md). Bundled third-party components are licensed under their own terms, listed in `THIRD-PARTY-NOTICES.txt` of an installation. Historical releases remain subject to the license text supplied with their respective release.
