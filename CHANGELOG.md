@@ -3,15 +3,15 @@
 All notable product changes are recorded here. Versions through 1.9.0 are
 historical releases; public Windows-installer distribution begins with 2.0.0.
 
-## Unreleased
-
 ### 2.0.0
 
-- Introduces the Windows installer distribution with a bundled Python runtime,
+- Introduces the Windows installer distribution with its bundled runtime,
   packaged dependencies and the native REAPER-AI launcher.
 - Updates replace program files while preserving existing application data.
-- Each public release will provide the installer and `SHA256SUMS.txt` for
+- The public release provides the installer and `SHA256SUMS.txt` for
   download verification.
+
+## Unreleased
 
 ## Historical releases
 

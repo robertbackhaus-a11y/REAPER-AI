@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The product is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-> The Windows installer distribution is prepared for release. v2.0.0 is not published until product approval is given.
+> REAPER-AI v2.0.0 is available as a public Windows installer release.
 
 ![REAPER-AI coding project with the task list, repository tree, source editor and activity panel](assets/reaper-ai-warm-paper-project-workspace.png)
 
