@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.1.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.1.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.1) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
 ![REAPER-AI task workspace with planning groups and master-detail view](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.1.0-task-workspace.png)
 
@@ -36,7 +36,7 @@ Normal REAPER-AI runs operate with the permissions of the initiating OS user. **
 
 ## Capabilities
 
-The following capabilities are available in the published v2.1.0 product. Where a capability has narrower practical validation, this is noted below.
+The following capabilities are available in the published v2.1.1 product. Where a capability has narrower practical validation, this is noted below.
 
 | Area | Capability |
 | --- | --- |
@@ -202,10 +202,10 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.1.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0)). Compare the installer's SHA-256 digest with that file before running it:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.1.1 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.1)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.1.0.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.1.1.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: [installation, update and uninstall](docs/REFERENCE.md#installation-on-windows-the-installer-v200). Versions up to v1.9.0 used the wheel procedure described in their tagged README.
@@ -349,11 +349,12 @@ On Windows, updates run through the installer of the new version (v2.0.0 and lat
 
 ## Project status and roadmap
 
-Status verified for the v2.1.0 release.
+Status verified for the v2.1.1 release.
 
 | Revision | Status | Scope |
 | --- | --- | --- |
-| [v2.1.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0) | Latest published release (Windows installer only) | Accepted task-workspace correction: compact planning groups, on-demand creation, exclusive master-detail task view and readable vertical chat navigation | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
+| [v2.1.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.1) | Latest published release (Windows installer only) | Planning-order assignment fix: generated tasks retain the planning order that started their run | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
+| [v2.1.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0) | Previous release (Windows installer only) | Accepted task-workspace correction: compact planning groups, on-demand creation, exclusive master-detail task view and readable vertical chat navigation | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
 | [v2.0.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.0.1) | Previous release | Bugfix release: unjustified input limits removed; full content persisted |
 | [v1.9.0](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.9.0) | Previous release | Operational Hygiene & Lifecycle Management: run logs below the installation instead of `%TEMP%`, one installation and update procedure, the final answer stored whole, marked task-handover cuts, MCP tool errors for the fetch and SQLite servers, SearXNG bridge removed |
 | [v1.8.1](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.8.1) | Earlier release | Own Web Search (Brave): web search through the Brave Search API instead of SearXNG, key in the settings like a provider key, search failures as MCP errors |
@@ -362,7 +363,7 @@ Status verified for the v2.1.0 release.
 
 ### Development direction
 
-v2.1.0 (Task Workspace Visual Acceptance Correction) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository ([release process](docs/RELEASE-PROCESS.md)). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the [roadmap](ROADMAP.md), section 1a, separates current planning from the development record.
+v2.1.1 (Planning-Order Assignment Fix) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository ([release process](docs/RELEASE-PROCESS.md)). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the [roadmap](ROADMAP.md), section 1a, separates current planning from the development record.
 
 The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The [development roadmap](ROADMAP.md) records work packages, decisions and historical acceptance.
 

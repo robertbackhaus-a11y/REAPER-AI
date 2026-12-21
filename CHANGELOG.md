@@ -3,6 +3,11 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.1.1 — Planning-Order Assignment Fix
+
+- Fixed planning-run task assignment: generated tasks now retain the planning
+  order that started their run.
+
 ## 2.1.0 — Task Workspace Visual Acceptance Correction
 
 - Added compact, collapsible planning-order groups with task status and
