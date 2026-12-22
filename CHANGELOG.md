@@ -3,6 +3,44 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.5.0 — HTTP/API and Git Tooling
+
+- HTTP/API requests (T08) in the existing fetch MCP server: `fetch` accepts any HTTP method, free request headers
+  (no allowlist), query parameters and one request body (JSON, form, text, the bytes of a file, or a multipart upload
+  with form fields), a timeout, redirect and TLS-verification switches. The original GET call and its output are
+  unchanged.
+- Results name the HTTP outcome (`ok` = status below 400), `status`, `reason`, `content_type`, `final_url`,
+  `redirects`, `elapsed_ms`, set cookies, and on request all response headers. A redirect that is not followed is a
+  result with `status` and `location`.
+- HTTP error semantics: 4xx/5xx stay tool errors by default; `error_as_result` returns them as results with status,
+  body and requested headers, `ok` false. Transport failures are tool errors in every mode and are named by kind
+  (timeout, DNS, TLS, connection, transport); invalid arguments, including conflicting request bodies, are named as
+  such. No automatic retries.
+- Cookies from responses are kept per server process and sent with later matching requests; with `"session": "run"`
+  they last for the run and never pass to another run. New installations register `fetch` with `"session": "run"`;
+  an existing `mcp.json` is not changed; a documented one-line PowerShell step adds `"session": "run"` to an
+  existing `fetch` entry only (docs/REFERENCE.md). The first sentence of both tool descriptions, which the compact
+  tool catalog shows, names the cookie behaviour for `session: run` and `session: call`.
+- `save_to` streams a response body (binary too) into a file without loading it into the context and without the
+  10 MB bound of context responses; incomplete files are removed. Relative paths for `save_to`, `body_file` and
+  `files` are workspace-relative: REAPER passes the run's workspace to the stdio MCP servers it starts as
+  `REAPER_WORKSPACE`.
+- `fetch_batch` runs several independent requests in one call, sequentially, through the same implementation; each
+  result keeps its index, status and error, and one failure does not drop the others.
+- Native Git read tools (T09): `git_status` returns branch, HEAD, detached state, upstream with ahead/behind against
+  the locally known upstream (no fetch), remotes, staged, unstaged, untracked and conflicting files (renames with the
+  old path) and keeps its former short text; a directory outside a repository is named as such. `git_diff` adds
+  `mode` `staged`, `unstaged`, `commit`, comparisons against a branch, tag or commit and between two refs, and marks
+  cut output; without arguments it is unchanged. New `git_log`: bounded history (default 20) with sha, date, author,
+  refs and tags, subject, optionally from a ref and for a path. All three take an optional `cwd` for another
+  repository. Git write operations stay shell commands; the web UI's Git views and buttons are unchanged.
+- System prompt: commit, push, tag and release are allowed when the task asks for them, with the configured Git
+  identity; no change of authorship, no AI or agent identity, a missing identity is reported; published history and
+  tags are not rewritten or force-pushed without an explicit request, and a general release task is not one.
+- Validation: automated tests with a local HTTP server and temporary Git repositories, and one practical run with a
+  local model. In that run the model used the new Git tools but did all HTTP work through the shell, so the agent's
+  practical use of the extended `fetch` tools is not yet demonstrated; no efficiency gain is claimed.
+
 ## 2.4.0 — Shell, File Tools & Browser-MCP Setup
 
 - Shell (T05): output and input of PowerShell commands are UTF-8. Before, PowerShell wrote its own output and decoded

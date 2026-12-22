@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.4.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.4.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.5.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.5.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
 ![REAPER-AI task workspace with planning orders, task status, attempts and per-task actions](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.4.0-task-workspace.png)
 
@@ -36,7 +36,7 @@ Normal REAPER-AI runs operate with the permissions of the initiating OS user. **
 
 ## Capabilities
 
-The following capabilities are available in the published v2.4.0 product. Where a capability has narrower practical validation, this is noted below.
+The following capabilities are available in the published v2.5.0 product. Where a capability has narrower practical validation, this is noted below.
 
 | Area | Capability |
 | --- | --- |
@@ -47,8 +47,8 @@ The following capabilities are available in the published v2.4.0 product. Where 
 | Run management | Live events, cancellation, time budgets, optional cost budgets, checkpoint recovery and attempt history |
 | Observability | Decision traces, tool observations, file-change evidence, verification timing and provider usage accounting |
 | Model providers | Ollama, OpenAI-compatible Chat Completions, OpenAI Responses and Anthropic Messages; image inputs (paste, drag and drop, file picker) for vision-capable models |
-| Integrations | Model Context Protocol (MCP) tool discovery and invocation through configured stdio or Streamable HTTP servers; bundled optional servers for web search (Brave Search API), HTTP web fetch and read-only SQLite queries; optional browser automation through Microsoft Playwright MCP; large tool sets are offered as a compact catalog with full schemas on demand |
-| Code review | Working-tree diffs, task-attributed changes, explicit Git commit and push actions |
+| Integrations | Model Context Protocol (MCP) tool discovery and invocation through configured stdio or Streamable HTTP servers; bundled optional servers for web search (Brave Search API), HTTP web fetch and API requests, and read-only SQLite queries; optional browser automation through Microsoft Playwright MCP; large tool sets are offered as a compact catalog with full schemas on demand |
+| Code review | Working-tree diffs, task-attributed changes, explicit Git commit and push actions; structured Git read tools for the agent (`git_status`, `git_diff` comparisons, `git_log`) |
 | Evaluation | Versioned local-model qualification catalog, isolated fixtures, deterministic checks and configuration fingerprints |
 
 ## Architecture
@@ -150,12 +150,14 @@ The built-in dispatcher exposes structured operations for source access and exec
 | Explore | `list_files`, `search_text`, `read_file`, `read_file_range` |
 | Navigate | `index_symbols`, `index_references`, `index_importers`, `read_symbol` |
 | Change | `write_file`, `apply_patch`, `replace_symbol` |
-| Verify | `shell`, `find_python`, `git_status`, `git_diff` |
+| Verify | `shell`, `find_python`, `git_status`, `git_diff`, `git_log` |
 | Integrate | Discovered, project-enabled tools with names such as `mcp:search:web_search` |
 
 Guarded edits use SHA-256 file-state checks. A targeted patch requires the expected source fragment to match uniquely. These mechanisms reduce accidental overwrites and stale edits through the built-in tools; arbitrary shell commands and MCP integrations do not inherit all file-tool guarantees.
 
-MCP server definitions are stored in `mcp.json` and managed globally; projects select which enabled servers to use. Optional servers ship with the package and are active only when entered in `mcp.json`: `python -m reaper_ai.search_mcp` searches the web through the Brave Search API (key saved in the settings like a provider key, failures reported as MCP errors) and returns titles, URLs and snippets; `python -m reaper_ai.fetch_mcp` fetches one HTTP(S) URL and returns readable text with headings, links and tables (no JavaScript); `python -m reaper_ai.sqlite_mcp` reads the schema of one SQLite database and runs read-only queries. All three report a call that did not deliver its result (network or HTTP error, SQL error, invalid argument) as an MCP tool error, so the run records it as a failed call with the reason. Other MCP clients in the same environment can use these servers as well. The former SearXNG bridge was removed in v1.9.0.
+MCP server definitions are stored in `mcp.json` and managed globally; projects select which enabled servers to use. Optional servers ship with the package and are active only when entered in `mcp.json`: `python -m reaper_ai.search_mcp` searches the web through the Brave Search API (key saved in the settings like a provider key, failures reported as MCP errors) and returns titles, URLs and snippets; `python -m reaper_ai.fetch_mcp` fetches one HTTP(S) URL and returns readable text with headings, links and tables (no JavaScript), and since v2.5.0 also sends API requests with any method, headers, query parameters and JSON, form, text or multipart bodies, keeps cookies for the run when its entry has `"session": "run"`, streams downloads into files (`save_to`) and runs several requests in one call (`fetch_batch`); `python -m reaper_ai.sqlite_mcp` reads the schema of one SQLite database and runs read-only queries. All three report a call that did not deliver its result (network or HTTP error, SQL error, invalid argument) as an MCP tool error, so the run records it as a failed call with the reason. Other MCP clients in the same environment can use these servers as well. The former SearXNG bridge was removed in v1.9.0.
+
+**Git read tools (since v2.5.0).** `git_status` reports branch, HEAD, upstream with ahead/behind, remotes and staged, unstaged and untracked files; `git_diff` compares the working tree, the index, a commit, a branch or tag, or two refs; `git_log` lists recent commits with author, tags and refs, optionally for a path. They only read. Commits, pushes, tags and other Git write operations run through the shell, and only when the task asks for them, with the configured Git identity. Details in [docs/REFERENCE.md](docs/REFERENCE.md).
 
 **Browser tools (since v2.3.0).** The agent can open, inspect, operate and check web applications in a real browser through the official [Microsoft Playwright MCP server](https://github.com/microsoft/playwright-mcp) (`@playwright/mcp` 0.0.88, pinned), registered as an ordinary MCP server `browser`: navigation and tabs, accessibility snapshots with element references, clicks, typing, forms, selects, keys, waiting, console messages, network requests, JavaScript evaluation and screenshots. The server keeps one headless Edge with an in-memory profile per run (`"session": "run"`), so page state survives between tool calls and personal browser profiles are not touched. Screenshots reach vision-capable models as images (Ollama, OpenAI, Anthropic, OpenAI-compatible); for a model without vision they are not sent and DOM-based checks remain. Optional: it needs Node.js 20+ and is installed once with `Install-BrowserMcp.ps1`; without it REAPER-AI works as before. Since v2.4.0 the installer ships the script in `<installation>\scripts`, so an installed version sets it up without a source checkout: `powershell -ExecutionPolicy Bypass -File C:\tools\Reaper-AI\scripts\Install-BrowserMcp.ps1 -Register`. Setup itself installs and registers nothing. Details in [docs/REFERENCE.md](docs/REFERENCE.md#mcp-tools).
 
@@ -206,17 +208,17 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.4.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.4.0)). Compare the installer's SHA-256 digest with that file before running it:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.5.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.5.0)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.4.0.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.5.0.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: [installation, update and uninstall](docs/REFERENCE.md#installation-on-windows-the-installer-v200). Versions up to v1.9.0 used the wheel procedure described in their tagged README.
 
 ### Install on Linux
 
-The public v2.0.0 distribution contains only the Windows installer. The latest pure-Python wheel is the one of the [v1.9.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.9.0) in the source repository; download it with its checksum, verify the checksum and run from a dedicated installation directory:
+The public v2.0.0 distribution contains only the Windows installer. The latest pure-Python wheel is the one of the v1.9.0 release in the source repository; download it with its checksum, verify the checksum and run from a dedicated installation directory:
 
 ```bash
 python3.12 -m venv .venv
@@ -326,7 +328,7 @@ Sources: [ROADMAP.md, sections 9c.15–9c.19](ROADMAP.md#9c15-pea02-with-a-local
 
 | Study | Finding |
 | --- | --- |
-| v1.7.3 practical acceptance | A repeat of a previously timed-out task on an isolated copy finished in 881 s. The run completed with the same model/profile and a larger budget, but a domain mapping remained wrong and the resulting business data was not adopted. [Release notes](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.7.3) |
+| v1.7.3 practical acceptance | A repeat of a previously timed-out task on an isolated copy finished in 881 s. The run completed with the same model/profile and a larger budget, but a domain mapping remained wrong and the resulting business data was not adopted. Release notes |
 | [VIPER-AI M3b: autonomous planning](docs/case-studies/CS-VIPER-M3B-AUTONOMOUS-PLANNING.md) | Sentinel planned and completed seven tasks without user intervention or timeouts. Nevertheless, only 2 of 9 required period results were calculable. The plan inherited an unverified assumption; the available task-update mechanism was not used. |
 | v1.8.0 practical acceptance | Three real work orders on the production installation with the same local model. Both LYP6-type research runs found that the data was already present and separated missing data from access obstacles; a database coverage analysis was answered completely through the read-only SQLite server. No helper script files and 1 failed tool call per research run (LYP6: 59 helper scripts, 15 failed calls). The model still switched off TLS verification in helper code, solved a bot check and once fetched an excluded source. [ROADMAP 9h.10](ROADMAP.md#9h10-practical-acceptance-18-december-2026) |
 | [VIPER-AI LYP6: problem solving](docs/case-studies/CS-VIPER-LYP6-PROBLEM-SOLVING.md) | Five tasks concluded that a freely accessible data source was unavailable. The gap was later closed using 698 daily prices from a free source. Search-result metadata and unsuccessful access attempts did not justify the original conclusion. |
@@ -347,31 +349,32 @@ The operational installation should use a wheel from a release tag, while a deve
 
 The data directory contains the SQLite database (`reaper-ai.sqlite3`), MCP definitions, optional local model-pricing data, the chat workspace and `tmp` for the agent's helper files. Run process logs go to `logs` beside `data` in an installation (`C:\tools\Reaper-AI\logs`), otherwise to `logs` inside the data directory; before v1.9.0 they were written to `%TEMP%`. Nothing in these folders is deleted automatically. Supported stored credentials on Windows are kept separately in Windows Credential Manager. Qualification results stay in `%LOCALAPPDATA%\REAPER-AI\qualification` (or `REAPER_QUAL_RESULTS`), outside the folders the test account can read.
 
-On Windows, updates run through the installer of the new version (v2.0.0 and later): it stops REAPER-AI, copies the database and `mcp.json` to `backup\update-<version>-<date>`, replaces the program files (`runtime`, `.venv`) and keeps `data`, `logs` and `backup`. Releases may include database migrations; consult the release-specific notes before rollback. Qualification users should additionally recheck test-account isolation and tooling after an update.
+On Windows, updates run through the installer of the new version (v2.0.0 and later): it stops REAPER-AI, copies the database and `mcp.json` to `backup\update-<version>-<date>`, replaces the program files (`runtime`, `.venv`) and keeps `data`, `logs` and `backup`. Releases may include database migrations; consult the release-specific notes before rollback. An update never changes an existing `mcp.json`; to keep HTTP cookies across `fetch` calls after updating from a version before v2.5.0, add `"session": "run"` to the existing `fetch` entry with the documented one-line step in [docs/REFERENCE.md](docs/REFERENCE.md) (it respects an explicit session mode and writes a backup). Qualification users should additionally recheck test-account isolation and tooling after an update.
 
 [Installation, upgrade, rollback and API reference](docs/REFERENCE.md)
 
 ## Project status and roadmap
 
-Status verified for the v2.4.0 release.
+Status verified for the v2.5.0 release.
 
 | Revision | Status | Scope |
 | --- | --- | --- |
-| [v2.4.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.4.0) | Latest published release (Windows installer only) | Shell, file tools and browser setup: UTF-8 shell output and input, commands beyond the command-line limit, `shell` working directory, kept UTF-8 byte order mark, readable encoding errors and patch location hints, browser MCP setup script in the installer (Windows PowerShell 5.1 compatible), smaller installer without build-runner Python files |
+| [v2.5.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.5.0) | Latest published release (Windows installer only) | HTTP/API and Git tooling: API requests in the fetch MCP server (any method, headers, query parameters, JSON/form/text/file/multipart bodies, structured results, `error_as_result`, cookies per run, streamed downloads with `save_to`, `fetch_batch`), structured Git read tools (`git_status`, `git_diff` comparisons, `git_log`), Git commission rule in the system prompt; practical agent use of the HTTP tools not yet demonstrated |
+| [v2.4.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.4.0) | Previous release (Windows installer only) | Shell, file tools and browser setup: UTF-8 shell output and input, commands beyond the command-line limit, `shell` working directory, kept UTF-8 byte order mark, readable encoding errors and patch location hints, browser MCP setup script in the installer (Windows PowerShell 5.1 compatible), smaller installer without build-runner Python files |
 | [v2.3.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.3.0) | Previous release (Windows installer only) | Browser tooling and dynamic tool discovery: browser automation through Microsoft Playwright MCP, MCP connections kept per run, MCP images for vision-capable models, compact MCP tool catalog with `describe_tool` |
 | [v2.2.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.2.0) | Previous release (Windows installer only) | Task management, usability and image inputs: compact planning-order overview and detail navigation, readable titles, Markdown task text, attempt history, targeted start/pause/cancel/rerun per planning order and task, image attachments for vision-capable models |
 | [v2.1.2](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.2) | Previous release (Windows installer only) | Execution efficiency: long-line search matches, numbered reads, failing tests first in diagnostics; shell commands no longer inherit the run's own engine variables |
 | [v2.1.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.1) | Previous release (Windows installer only) | Planning-order assignment fix: generated tasks retain the planning order that started their run | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
 | [v2.1.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0) | Previous release (Windows installer only) | Accepted task-workspace correction: compact planning groups, on-demand creation, exclusive master-detail task view and readable vertical chat navigation | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
 | [v2.0.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.0.1) | Previous release | Bugfix release: unjustified input limits removed; full content persisted |
-| [v1.9.0](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.9.0) | Previous release | Operational Hygiene & Lifecycle Management: run logs below the installation instead of `%TEMP%`, one installation and update procedure, the final answer stored whole, marked task-handover cuts, MCP tool errors for the fetch and SQLite servers, SearXNG bridge removed |
-| [v1.8.1](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.8.1) | Earlier release | Own Web Search (Brave): web search through the Brave Search API instead of SearXNG, key in the settings like a provider key, search failures as MCP errors |
-| [v1.8.0](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.8.0) | Earlier release | Tooling, Search & Usability: web fetch and read-only SQLite MCP servers, SearXNG diagnostics, marked instead of silent cuts, temporary work area, project run budget in the browser, task list and attempts, dark theme |
-| [v1.7.3](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.7.3), commit `259edac` | Earlier release | Operational reliability, default run budget, time awareness, retained notes and incomplete-run reporting |
+| v1.9.0 | Previous release | Operational Hygiene & Lifecycle Management: run logs below the installation instead of `%TEMP%`, one installation and update procedure, the final answer stored whole, marked task-handover cuts, MCP tool errors for the fetch and SQLite servers, SearXNG bridge removed |
+| v1.8.1 | Earlier release | Own Web Search (Brave): web search through the Brave Search API instead of SearXNG, key in the settings like a provider key, search failures as MCP errors |
+| v1.8.0 | Earlier release | Tooling, Search & Usability: web fetch and read-only SQLite MCP servers, SearXNG diagnostics, marked instead of silent cuts, temporary work area, project run budget in the browser, task list and attempts, dark theme |
+| v1.7.3, commit `259edac` | Earlier release | Operational reliability, default run budget, time awareness, retained notes and incomplete-run reporting |
 
 ### Development direction
 
-v2.4.0 (Shell, File Tools & Browser-MCP Setup) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository ([release process](docs/RELEASE-PROCESS.md)). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the [roadmap](ROADMAP.md), section 1a, separates current planning from the development record.
+v2.5.0 (HTTP/API & Git Tooling) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository ([release process](docs/RELEASE-PROCESS.md)). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the [roadmap](ROADMAP.md), section 1a, separates current planning from the development record.
 
 The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The [development roadmap](ROADMAP.md) records work packages, decisions and historical acceptance.
 
@@ -395,7 +398,7 @@ The project's development order is technical foundation, functional completeness
 | [Model evaluations](MODELCHOICE.md) | Models, settings and historical test conditions |
 | [Qualification guide](docs/LLM-QUALIFICATION.md) | Configure, execute and interpret qualification runs |
 | [Architecture comparison](docs/ARCHITECTURE-COMPARISON.md) | Research notes and design decisions |
-| [Releases](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases) | Published versions, artifacts and version-specific changes |
+| [Releases](https://github.com/robertbackhaus-a11y/REAPER-AI/releases) | Published versions, artifacts and version-specific changes |
 | [Security policy](SECURITY.md) | Operational boundaries and private vulnerability reporting |
 
 The implementation is under `src/reaper_ai/`, the packaged qualification suite under `src/reaper_ai/qualification/`, and model-free regression tests under `tests/`. To run repository tests from an installed development checkout:
