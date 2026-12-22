@@ -319,7 +319,7 @@ An earlier account of execution inefficiency is available in [When an AI Agent R
 
 ## Installation lifecycle and data
 
-The operational installation should use a wheel from a release tag, while a development checkout uses a separate editable environment. Application-owned data is resolved in this order:
+The operational installation is made with the Windows installer (from v2.0.0 on), while a development checkout uses a separate editable environment. Application-owned data is resolved in this order:
 
 1. Explicit `REAPER_DATA_DIR`.
 2. Existing installation-local `data` directory beside the virtual environment.
