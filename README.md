@@ -8,11 +8,11 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.1.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.1) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.4.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.4.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
-![REAPER-AI task workspace with planning groups and master-detail view](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.1.0-task-workspace.png)
+![REAPER-AI task workspace with planning orders, task status, attempts and per-task actions](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.4.0-task-workspace.png)
 
-*Actual application screenshot, v2.1.0: compact planning groups and the accepted task workspace in the Warm Paper interface.*
+*Actual application screenshot, v2.4.0 (sample data): planning orders with progress, task status and attempts, per-task start, retry and resume actions, and the agent activity panel in the Warm Paper interface.*
 
 [Get started](#get-started) · [Architecture](#architecture) · [Model providers](#model-providers-and-configuration) · [Model qualification](#model-qualification) · [Practical evidence](#real-world-engineering-case-studies) · [Operations reference](docs/REFERENCE.md)
 
@@ -36,18 +36,18 @@ Normal REAPER-AI runs operate with the permissions of the initiating OS user. **
 
 ## Capabilities
 
-The following capabilities are available in the published v2.1.1 product. Where a capability has narrower practical validation, this is noted below.
+The following capabilities are available in the published v2.4.0 product. Where a capability has narrower practical validation, this is noted below.
 
 | Area | Capability |
 | --- | --- |
 | Autonomous execution | Iterative source investigation, implementation, shell execution, verification, correction and final reporting |
 | Repository intelligence | Indexed files, definitions, imports, references, related tests and task-relevant project context |
-| Editing | Hash-guarded file writes, exact text patches, symbol-level reads and replacements, browser editor |
+| Editing | Hash-guarded file writes, exact text patches with location hints on failure, symbol-level reads and replacements, LF/CRLF and UTF-8 byte order mark preserved, browser editor |
 | Project workflow | Coding and general chat projects, searchable vertical conversations, project knowledge, compact planning-order task groups, on-demand task creation, master-detail task view, sequential tasks and Sentinel-assisted planning |
 | Run management | Live events, cancellation, time budgets, optional cost budgets, checkpoint recovery and attempt history |
 | Observability | Decision traces, tool observations, file-change evidence, verification timing and provider usage accounting |
-| Model providers | Ollama, OpenAI-compatible Chat Completions, OpenAI Responses and Anthropic Messages |
-| Integrations | Model Context Protocol (MCP) tool discovery and invocation through configured stdio or Streamable HTTP servers; bundled optional servers for web search (Brave Search API), HTTP web fetch and read-only SQLite queries |
+| Model providers | Ollama, OpenAI-compatible Chat Completions, OpenAI Responses and Anthropic Messages; image inputs (paste, drag and drop, file picker) for vision-capable models |
+| Integrations | Model Context Protocol (MCP) tool discovery and invocation through configured stdio or Streamable HTTP servers; bundled optional servers for web search (Brave Search API), HTTP web fetch and read-only SQLite queries; optional browser automation through Microsoft Playwright MCP; large tool sets are offered as a compact catalog with full schemas on demand |
 | Code review | Working-tree diffs, task-attributed changes, explicit Git commit and push actions |
 | Evaluation | Versioned local-model qualification catalog, isolated fixtures, deterministic checks and configuration fingerprints |
 
@@ -157,6 +157,10 @@ Guarded edits use SHA-256 file-state checks. A targeted patch requires the expec
 
 MCP server definitions are stored in `mcp.json` and managed globally; projects select which enabled servers to use. Optional servers ship with the package and are active only when entered in `mcp.json`: `python -m reaper_ai.search_mcp` searches the web through the Brave Search API (key saved in the settings like a provider key, failures reported as MCP errors) and returns titles, URLs and snippets; `python -m reaper_ai.fetch_mcp` fetches one HTTP(S) URL and returns readable text with headings, links and tables (no JavaScript); `python -m reaper_ai.sqlite_mcp` reads the schema of one SQLite database and runs read-only queries. All three report a call that did not deliver its result (network or HTTP error, SQL error, invalid argument) as an MCP tool error, so the run records it as a failed call with the reason. Other MCP clients in the same environment can use these servers as well. The former SearXNG bridge was removed in v1.9.0.
 
+**Browser tools (since v2.3.0).** The agent can open, inspect, operate and check web applications in a real browser through the official [Microsoft Playwright MCP server](https://github.com/microsoft/playwright-mcp) (`@playwright/mcp` 0.0.88, pinned), registered as an ordinary MCP server `browser`: navigation and tabs, accessibility snapshots with element references, clicks, typing, forms, selects, keys, waiting, console messages, network requests, JavaScript evaluation and screenshots. The server keeps one headless Edge with an in-memory profile per run (`"session": "run"`), so page state survives between tool calls and personal browser profiles are not touched. Screenshots reach vision-capable models as images (Ollama, OpenAI, Anthropic, OpenAI-compatible); for a model without vision they are not sent and DOM-based checks remain. Optional: it needs Node.js 20+ and is installed once with `Install-BrowserMcp.ps1`; without it REAPER-AI works as before. Since v2.4.0 the installer ships the script in `<installation>\scripts`, so an installed version sets it up without a source checkout: `powershell -ExecutionPolicy Bypass -File C:\tools\Reaper-AI\scripts\Install-BrowserMcp.ps1 -Register`. Setup itself installs and registers nothing. Details in [docs/REFERENCE.md](docs/REFERENCE.md#mcp-tools).
+
+**Dynamic MCP tool discovery (since v2.3.0).** A large MCP tool set, such as the 42 browser tools, reaches the model as a catalog with one line per tool (about 5 KB instead of about 33 KB of schemas at every decision). The model retrieves complete descriptions and input schemas on demand with `describe_tool`, for several tools in one call; tools stay directly callable, and a call rejected for arguments that violate the schema returns the schema. Small tool sets keep their full schemas.
+
 ### Operating boundaries
 
 - Bind the service to loopback (default: `127.0.0.1`). The implemented Host and browser-origin request guards do **not** provide user authentication. Do not expose the service directly to an untrusted network.
@@ -202,10 +206,10 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.1.1 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.1)). Compare the installer's SHA-256 digest with that file before running it:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.4.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.4.0)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.1.1.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.4.0.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: [installation, update and uninstall](docs/REFERENCE.md#installation-on-windows-the-installer-v200). Versions up to v1.9.0 used the wheel procedure described in their tagged README.
@@ -349,11 +353,15 @@ On Windows, updates run through the installer of the new version (v2.0.0 and lat
 
 ## Project status and roadmap
 
-Status verified for the v2.1.1 release.
+Status verified for the v2.4.0 release.
 
 | Revision | Status | Scope |
 | --- | --- | --- |
-| [v2.1.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.1) | Latest published release (Windows installer only) | Planning-order assignment fix: generated tasks retain the planning order that started their run | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
+| [v2.4.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.4.0) | Latest published release (Windows installer only) | Shell, file tools and browser setup: UTF-8 shell output and input, commands beyond the command-line limit, `shell` working directory, kept UTF-8 byte order mark, readable encoding errors and patch location hints, browser MCP setup script in the installer (Windows PowerShell 5.1 compatible), smaller installer without build-runner Python files |
+| [v2.3.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.3.0) | Previous release (Windows installer only) | Browser tooling and dynamic tool discovery: browser automation through Microsoft Playwright MCP, MCP connections kept per run, MCP images for vision-capable models, compact MCP tool catalog with `describe_tool` |
+| [v2.2.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.2.0) | Previous release (Windows installer only) | Task management, usability and image inputs: compact planning-order overview and detail navigation, readable titles, Markdown task text, attempt history, targeted start/pause/cancel/rerun per planning order and task, image attachments for vision-capable models |
+| [v2.1.2](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.2) | Previous release (Windows installer only) | Execution efficiency: long-line search matches, numbered reads, failing tests first in diagnostics; shell commands no longer inherit the run's own engine variables |
+| [v2.1.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.1) | Previous release (Windows installer only) | Planning-order assignment fix: generated tasks retain the planning order that started their run | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
 | [v2.1.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.1.0) | Previous release (Windows installer only) | Accepted task-workspace correction: compact planning groups, on-demand creation, exclusive master-detail task view and readable vertical chat navigation | Windows installer (Inno Setup) with its own Python 3.12 runtime and a native (Cython) package, Start menu start with one server per installation, Stop button in the web interface |
 | [v2.0.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.0.1) | Previous release | Bugfix release: unjustified input limits removed; full content persisted |
 | [v1.9.0](https://github.com/robertbackhaus-a11y/REAPER-AI-SOURCE/releases/tag/v1.9.0) | Previous release | Operational Hygiene & Lifecycle Management: run logs below the installation instead of `%TEMP%`, one installation and update procedure, the final answer stored whole, marked task-handover cuts, MCP tool errors for the fetch and SQLite servers, SearXNG bridge removed |
@@ -363,7 +371,7 @@ Status verified for the v2.1.1 release.
 
 ### Development direction
 
-v2.1.1 (Planning-Order Assignment Fix) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository ([release process](docs/RELEASE-PROCESS.md)). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the [roadmap](ROADMAP.md), section 1a, separates current planning from the development record.
+v2.4.0 (Shell, File Tools & Browser-MCP Setup) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository ([release process](docs/RELEASE-PROCESS.md)). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the [roadmap](ROADMAP.md), section 1a, separates current planning from the development record.
 
 The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The [development roadmap](ROADMAP.md) records work packages, decisions and historical acceptance.
 
