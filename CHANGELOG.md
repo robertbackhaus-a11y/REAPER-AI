@@ -3,6 +3,71 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.6.0 — Multimodal & Artifact Integration
+
+- Files of any type as attachments (MM-04) in chat, single tasks and planning orders: file picker, drag and drop and
+  Ctrl+V as before; images keep their preview, other files show name, type, size and a file symbol; removal before
+  sending deletes an already stored upload again. There is no file type allowlist and no REAPER size or count limit.
+  Files are stored once (content-addressed) and given to the agent by reference (name, stored path, type, size); the
+  agent reads them with `read_file`, `view_image`, `search_text`, the shell or MCP tools. Large files are uploaded as
+  the raw request body (`POST /attachments/raw`, streamed); the base64 JSON upload stays.
+- Conversation continuity (MM-03): images and files of earlier messages stay available in later runs of the same
+  conversation, listed by reference in the run context with unique names for repeated file names (`shot-2.png`);
+  images reopen with `view_image`, nothing is re-sent automatically, nothing is copied. Attachments of the current
+  request are listed separately from earlier ones, and an earlier upload of the same bytes names the current file. The same names apply after
+  pause, resume and restart.
+- Provider-aware image preparation with Pillow (MM-02): a copy of an image is scaled or converted only when a
+  provider's documented limits require it (Anthropic: formats, 5 MB per image on the base64 string, 8,000 px, 2,000 px
+  with more than 20 images, 100 images and 32 MB per request; OpenAI: formats, static GIF, 1,500 images and 512 MB per
+  request); Ollama and OpenAI-compatible servers document no limits and get the original. Aspect ratio is kept, PNG is
+  switched to JPEG only to meet a byte limit. The original stays unchanged; original and sent size, dimensions and the
+  preparation steps are recorded without image data. Raster formats other than PNG/JPEG/GIF/WebP (BMP, TIFF, …) are
+  converted when the provider does not accept them. The images per request (default 8, documented maximum caps it)
+  are configurable with `REAPER_MAX_IMAGES_PER_REQUEST`; images beyond it follow with the next request.
+- Rejected images (MM-01): a provider rejection that is about the images (limit exceeded, unsupported format, damaged
+  image, missing vision support) no longer ends the run. Size and format problems lead to a new preparation with at
+  most two bounded retries (2,000 px, then 1,000 px); then the decision is asked without the images with a note that
+  names them. Vision is switched off for the run only when the provider says the model cannot read images. General
+  HTTP 400 errors without an image reference are not treated as image errors. User images that could not be processed
+  are named to the model (it must not describe them and says so in its answer) and in the run result
+  (`images_not_delivered`). No automatic model switch.
+- PDF (MM-06, pypdfium2): `read_file` returns the text of a PDF page by page (`--- page N of M ---`, optional `pages`
+  such as `3`, `2-5`, `1,4-6`), stops at a bounded size after a whole page and names the next page; a page without a
+  text layer says so. `view_image(path, page=N)` renders one page as an image for the vision path (scans, diagrams).
+  No OCR engine, no Office parser, no provider-native PDF upload.
+- Deliverables (MM-08): the final decision may name `deliverables` (path and description); REAPER records name, path,
+  type, size, SHA-256 and time. Files a shell command or MCP tool names by absolute path and wrote during that call are
+  recorded as observed output files (no file system scan). The run result keeps both in `artifacts`, separate from the
+  ordinary changed files; a missing or since modified file is shown as such. The web UI lists the work results under the
+  answer with download links.
+- Estimates (MM-09): the documented image token calculations (Anthropic w·h/750 after its downscaling; OpenAI GPT-4o
+  tiles) join the context estimate and the cost reservation, from the sizes actually sent; providers without a
+  documented calculation stay unknown. The provider's reported usage stays authoritative. No image budget and no
+  automatic quality reduction.
+- REST API (MM-05): `GET /attachments` (by project, conversation, run, task, planning order, or `unbound=true`),
+  `DELETE /attachments/{id}` (unsent uploads), `POST /attachments/raw`, `GET /attachments/{id}/content?download=`,
+  `GET /runs/{id}/images` (sent, not sent and stored run images with sizes and preparation), `GET /runs/{id}/images/{id}`,
+  `GET /runs/{id}/artifacts`, `GET /runs/{id}/artifacts/{artifact_id}/content`, `GET /projects/{id}/files/raw`,
+  `GET /capabilities`, `GET /projects/{id}/capabilities`. Existing endpoints are unchanged; the limit of 8 attachment
+  ids per request is removed. The web UI reads limits and vision support from the capabilities endpoint and run images
+  from the run images endpoint instead of decision traces.
+- Lifecycle (MM-07): deleting a project removes its attachment rows, the stored attachment files no other row refers
+  to, and its runs' image folders. Workspace files and work results outside REAPER's data directory are never deleted.
+  No time-based deletion.
+- Dependencies: Pillow 12.3 and pypdfium2 5.16 (PDFium bundled in the wheel), both installed by the installer; the
+  build checks that both native libraries load and render. THIRD-PARTY-NOTICES.txt now includes license files in
+  subfolders of a package's `licenses` folder (PDFium and its bundled libraries).
+- Fixes from the practical and manual acceptance: the attachment references of the run context now reach every
+  decision request (before, they were stored but not sent); attachments of the current message or task are listed
+  apart from earlier ones (`attached_to_this_task`), and an earlier upload with the same content names the current
+  file (`same_file_as`); MIME types from Python's own table instead of the Windows registry; run images listed from
+  the run's events; a PDF read is no longer reported as a changed file; the raw project file download stays inside
+  the workspace.
+- Limits: cloud providers (OpenAI, Anthropic, OpenAI-compatible services) are checked at interface level against their documented formats and limits, without practical paid calls; scanned PDF pages are read visually through the vision path (`view_image` per page), there is no separate OCR engine; audio, video and image generation are not part of this release (MM-10 to MM-13 deferred); image token estimates exist only where a provider documents a calculation (Anthropic, OpenAI), otherwise they stay unknown; the number of images per model request is configurable (`REAPER_MAX_IMAGES_PER_REQUEST`, default 8), further images stay available by reference through `view_image`.
+- Validation: 315 automated tests; practical runs with a local vision model (image and CSV, PDF text and a rendered
+  page, an earlier image in a follow-up, a newly attached file told apart from an earlier one with the same name).
+  No quality or efficiency gain is claimed.
+
 ## 2.5.0 — HTTP/API and Git Tooling
 
 - HTTP/API requests (T08) in the existing fetch MCP server: `fetch` accepts any HTTP method, free request headers
