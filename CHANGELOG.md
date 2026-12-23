@@ -3,6 +3,31 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.7.0 — Process Lifetime
+
+- Background processes with an explicit lifetime (T03): new agent tool `background_process` with `start`, `status`
+  and `stop`. `lifetime: "run"` (default) ends with the run like every shell child; `lifetime: "persistent"` keeps a
+  server or development instance running after run end, pause, cancel and a restart of REAPER-AI until it is stopped.
+  An optional readiness check (`ready_url` or `ready_port`) is waited for, and `ready` is reported only when it
+  succeeded. Status and exit code are read from the operating system and stated only when observed; a launcher that
+  starts the application and exits leaves the application identifiable and stoppable. Records and logs are kept in
+  `data\processes` after a stop.
+- REST API: `GET /processes` lists background processes with their current state, `POST /processes/{id}/stop` stops
+  one with everything it started.
+- Shell fix (T03-1): a command that starts a background process with redirected output (`Start-Process
+  -RedirectStandardOutput …`) no longer runs into the timeout. The call returns when the shell ends, with its output,
+  and no longer reports a termination that did not happen; a real timeout still ends the process tree and says so
+  only when confirmed.
+- System prompt: process lifetime of shell children, `Start-Process -Wait` waits for the whole process tree, when to
+  use `background_process` and how to report a persistent process.
+- The run's Job Object now permits breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`), so a persistent process can leave it;
+  every other process stays in the job and is ended with the run as before. API cancellation no longer ends the
+  supervisor's process tree by parent PID (`taskkill /T`), which would have ended persistent processes; the Job Object
+  close ends the run's processes.
+- T04 (services and scheduled tasks) evaluated: covered by the shell's PowerShell cmdlets, no change.
+- Note for updates: stop persistent background processes started from the installation before updating it if they
+  run from its files.
+
 ## 2.6.0 — Multimodal & Artifact Integration
 
 - Files of any type as attachments (MM-04) in chat, single tasks and planning orders: file picker, drag and drop and

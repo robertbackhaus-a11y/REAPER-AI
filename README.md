@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.6.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.6.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.7.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.7.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
 ![REAPER-AI task workspace with planning orders, task status, attempts and per-task actions](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.4.0-task-workspace.png)
 
@@ -35,7 +35,7 @@ Normal REAPER-AI runs operate with the permissions of the initiating OS user. **
 
 ## Capabilities
 
-The following capabilities are available in the published v2.6.0 product. Where a capability has narrower practical validation, this is noted below.
+The following capabilities are available in the published v2.7.0 product. Where a capability has narrower practical validation, this is noted below.
 
 | Area | Capability |
 | --- | --- |
@@ -149,7 +149,7 @@ The built-in dispatcher exposes structured operations for source access and exec
 | Explore | `list_files`, `search_text`, `read_file`, `read_file_range` |
 | Navigate | `index_symbols`, `index_references`, `index_importers`, `read_symbol` |
 | Change | `write_file`, `apply_patch`, `replace_symbol` |
-| Verify | `shell`, `find_python`, `git_status`, `git_diff`, `git_log` |
+| Verify | `shell`, `background_process`, `find_python`, `git_status`, `git_diff`, `git_log` |
 | Integrate | Discovered, project-enabled tools with names such as `mcp:search:web_search` |
 
 Guarded edits use SHA-256 file-state checks. A targeted patch requires the expected source fragment to match uniquely. These mechanisms reduce accidental overwrites and stale edits through the built-in tools; arbitrary shell commands and MCP integrations do not inherit all file-tool guarantees.
@@ -161,6 +161,8 @@ MCP server definitions are stored in `mcp.json` and managed globally; projects s
 **Attachments, PDF and work results (since v2.6.0).** Files of any type can be attached to chat messages, tasks and planning orders; images reach vision-capable models as images (a copy is scaled or converted only where a provider documents limits, and a rejected image no longer ends the run), every other file is given to the agent by path and read with its tools. Attachments of earlier messages stay available in later runs of the conversation. PDFs are read page by page as text, and single pages can be viewed as images (scans, diagrams). Files the agent names as results are listed under its answer with download links. All of it is available through the REST API. Limits: cloud providers (OpenAI, Anthropic, OpenAI-compatible services) are checked at interface level against their documented formats and limits, without practical paid calls; scanned PDF pages are read visually through the vision path (`view_image` per page), there is no separate OCR engine; audio, video and image generation are not part of this release (MM-10 to MM-13 deferred); image token estimates exist only where a provider documents a calculation (Anthropic, OpenAI), otherwise they stay unknown; the number of images per model request is configurable (`REAPER_MAX_IMAGES_PER_REQUEST`, default 8), further images stay available by reference through `view_image`. Details in the operations reference.
 
 ![REAPER-AI chat with a file attached to the current message, the agent's evaluation and the work results with download links](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.6.0-attachments-results.png)
+
+**Background processes (since v2.7.0).** Every process a shell command starts ends with the run, also on pause or cancel. For a server, a development instance or another long-running program the agent uses `background_process`: `lifetime: "run"` (default) ends with the run, `lifetime: "persistent"` keeps it running after the run, pause, cancel and a restart of REAPER-AI until it is stopped. An optional readiness check (URL or port) is waited for, and the process is reported ready only when the check succeeded; state and exit code are read from the operating system. A launcher that starts the application and exits leaves the application stoppable. `GET /processes` lists these processes, `POST /processes/{id}/stop` stops one with everything it started; logs stay in `data\processes`. There is no automatic monitoring or restart. Windows services and scheduled tasks are handled through PowerShell in the shell. Details in the operations reference.
 
 **Browser tools (since v2.3.0).** The agent can open, inspect, operate and check web applications in a real browser through the official [Microsoft Playwright MCP server](https://github.com/microsoft/playwright-mcp) (`@playwright/mcp` 0.0.88, pinned), registered as an ordinary MCP server `browser`: navigation and tabs, accessibility snapshots with element references, clicks, typing, forms, selects, keys, waiting, console messages, network requests, JavaScript evaluation and screenshots. The server keeps one headless Edge with an in-memory profile per run (`"session": "run"`), so page state survives between tool calls and personal browser profiles are not touched. Screenshots reach vision-capable models as images (Ollama, OpenAI, Anthropic, OpenAI-compatible); for a model without vision they are not sent and DOM-based checks remain. Optional: it needs Node.js 20+ and is installed once with `Install-BrowserMcp.ps1`; without it REAPER-AI works as before. Since v2.4.0 the installer ships the script in `<installation>\scripts`, so an installed version sets it up without a source checkout: `powershell -ExecutionPolicy Bypass -File C:\tools\Reaper-AI\scripts\Install-BrowserMcp.ps1 -Register`. Setup itself installs and registers nothing. Details in the operations reference.
 
@@ -211,10 +213,10 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.6.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.6.0)). Compare the installer's SHA-256 digest with that file before running it:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.7.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.7.0)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.6.0.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.7.0.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: installation, update and uninstall. Versions up to v1.9.0 used the wheel procedure described in their tagged README.
@@ -331,11 +333,12 @@ On Windows, updates run through the installer of the new version (v2.0.0 and lat
 
 ## Project status and roadmap
 
-Status verified for the v2.6.0 release.
+Status verified for the v2.7.0 release.
 
 | Revision | Status | Scope |
 | --- | --- | --- |
-| [v2.6.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.6.0) | Latest published release (Windows installer only) | Multimodal and artifact integration: attachments of any file type in chat, tasks and planning orders, provider-aware image preparation and robust handling of rejected images, earlier attachments reusable in later runs of a conversation, PDF text by page and pages as images, work results with download, complete REST API for attachments, run images, work results and capabilities, image token estimates where documented; no OCR engine, no audio, video or image generation |
+| [v2.7.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.7.0) | Latest published release (Windows installer only) | Process lifetime: background processes with an explicit lifetime (`background_process`: start, status, stop; `run` ends with the run, `persistent` keeps a server or development instance running after the run and a REAPER-AI restart until it is stopped), readiness check, REST API `GET /processes` and `POST /processes/{id}/stop`, shell commands that start background processes with redirected output no longer run into the timeout; services and scheduled tasks stay with the shell |
+| [v2.6.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.6.0) | Previous release (Windows installer only) | Multimodal and artifact integration: attachments of any file type in chat, tasks and planning orders, provider-aware image preparation and robust handling of rejected images, earlier attachments reusable in later runs of a conversation, PDF text by page and pages as images, work results with download, complete REST API for attachments, run images, work results and capabilities, image token estimates where documented; no OCR engine, no audio, video or image generation |
 | [v2.5.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.5.0) | Previous release (Windows installer only) | HTTP/API and Git tooling: API requests in the fetch MCP server (any method, headers, query parameters, JSON/form/text/file/multipart bodies, structured results, `error_as_result`, cookies per run, streamed downloads with `save_to`, `fetch_batch`), structured Git read tools (`git_status`, `git_diff` comparisons, `git_log`), Git commission rule in the system prompt; practical agent use of the HTTP tools not yet demonstrated |
 | [v2.4.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.4.0) | Previous release (Windows installer only) | Shell, file tools and browser setup: UTF-8 shell output and input, commands beyond the command-line limit, `shell` working directory, kept UTF-8 byte order mark, readable encoding errors and patch location hints, browser MCP setup script in the installer (Windows PowerShell 5.1 compatible), smaller installer without build-runner Python files |
 | [v2.3.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.3.0) | Previous release (Windows installer only) | Browser tooling and dynamic tool discovery: browser automation through Microsoft Playwright MCP, MCP connections kept per run, MCP images for vision-capable models, compact MCP tool catalog with `describe_tool` |
@@ -351,7 +354,7 @@ Status verified for the v2.6.0 release.
 
 ### Development direction
 
-v2.6.0 (Multimodal & Artifact Integration) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
+v2.7.0 (Process Lifetime) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
 
 The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The development roadmap records work packages, decisions and historical acceptance.
 
