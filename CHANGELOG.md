@@ -3,6 +3,36 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.8.0 — Global Inference Defaults
+
+- REAPER-wide inference defaults (INF01) under *Einstellungen → Global → Inferenz-Standardwerte*: temperature, Top P,
+  Top K, context size and max output tokens with one value each, and thinking/reasoning per provider type with that
+  provider's own parameters and values (Ollama `think`, OpenAI `reasoning_effort` for API key and ChatGPT separately,
+  Anthropic `effort` and `thinking`). Each provider receives only the parameters it supports (no temperature for
+  Anthropic or the ChatGPT subscription; the context size goes to Ollama as `num_ctx` and is REAPER's context budget
+  elsewhere).
+- Resolution per parameter: explicit project value, else the connection/model profile, else the REAPER default, else
+  the provider or model default. `0`, `0.0` and `false` are values. Running and resumed runs keep the parameters
+  recorded at their start.
+- Origin display on every parameter field of a project and a model profile (*Projekt*, *Modellprofil*,
+  *REAPER-Standard*, *Standard*) with the effective value; reset to inheritance per parameter in projects and, new, in
+  model profiles; reset of all parameters of a project.
+- Central reset: one selected parameter returns to inheritance in all projects and model profiles after a
+  confirmation that names the affected entries. Only on this explicit action, never on update.
+- An inherited thinking/reasoning default that the provider's model list reports as unsupported for the selected
+  model is left out instead of blocking the run. Explicit project and model profile values are refused as before.
+- API: `GET/PUT /app-settings` with `inference_defaults` and `inference_defaults_by_provider`;
+  `POST /inference-defaults/reset` (preview, then `apply`).
+- **Behavior correction:** from v1.7.0 to v2.7.0 the `temperature` and `top_p` of a model profile (global model
+  parameters of a connection) for OpenAI (API key) and OpenAI-compatible connections were saved and shown but dropped
+  at run start, so the provider default applied. They now reach the provider. A project that inherits such a profile
+  value runs with that value from now on; check those profiles after the update. Ollama and Anthropic are not affected.
+- Note for updates: nothing is migrated or changed. Without REAPER defaults the parameters resolve exactly as in
+  v2.7.0. Projects created before v1.7.0 still hold all four Ollama values as their own values and inherit nothing until
+  they are reset (per project or centrally).
+- Limitations: the context size as REAPER default is at most 131,072 (Ollama's `num_ctx` range; larger cloud context
+  windows stay possible as project or profile values); the run history records the effective values, not their origin.
+
 ## 2.7.0 — Process Lifetime
 
 - Background processes with an explicit lifetime (T03): new agent tool `background_process` with `start`, `status`
