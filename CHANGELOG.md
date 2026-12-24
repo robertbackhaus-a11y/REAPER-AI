@@ -3,6 +3,58 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.8.1 — Correctness & Reliability
+
+Bugfix release. It brings no new feature and no new dependency and keeps the v2.8.0 inheritance order (project →
+model profile → REAPER default → provider default).
+
+- **Run verdict:** a final decision without `outcome` is no longer counted as `completed`; it is returned to the model
+  as an invalid answer. A planning run is judged by its validated task list. When the model declares `completed`
+  while naming missing deliverables in its own verification, it is asked once to resolve this; if it confirms, the
+  run is reported as `partial` with `contradictions` and `declared_outcome`. An explicit, consistent `completed`
+  stays `completed` (no blanket rule, no additional model review).
+- **Run status from types, not texts:** the status of a finished run follows the model's outcome only; an error text
+  that happens to contain "budget exhausted" no longer decides it. A run that ends through the cost budget or an
+  unexpected error keeps the changed files, notes and artifacts recorded in its last checkpoint.
+- **Interrupted actions:** before a non-repeatable tool (write, patch, shell, background process, MCP and similar)
+  starts, the checkpoint records that it is about to run. A resume after an interruption at that point does not run
+  the action again; it reports it as `execution: uncertain` with a note to check the state first
+  (`uncertain_executions` in the result). Read-only tools run again as before.
+- **Context budget:** the run context is reduced as a structure (always valid JSON, largest values first, the task
+  last and with a visible note) instead of cutting a JSON string. The decision request stays within the configured
+  budget. A context window too small for the fixed parts ends the run before the first model call with cause
+  `context_window_too_small` and the required size.
+- **Planned tasks** get the project's run time budget instead of a fixed 1,260 seconds (planning and manual add).
+- **Search tools:** a failing reference search reports the error instead of an empty hit list; a missing path is
+  distinguished from a path without hits; truncation information is kept.
+- **MCP calls** are bounded by the remaining run time.
+- **Task attempts:** a run is assigned to the task that started it (`runs.task_id`, additive column). A chat question
+  in a task's conversation is no longer listed as an attempt. Older runs without that column are shown as before and
+  marked as reconstructed.
+- **Inference parameters (INF01 follow-up):**
+  - An inherited max output tokens above the model's reported limit is lowered to that limit instead of refusing the
+    run; an explicit project or profile value above the limit is still refused, and the message names its origin.
+    The Anthropic provider default of 16,000 is lowered the same way for models with a smaller limit.
+  - An inherited thinking or effort value that conflicts with an explicit value is left out (for example Anthropic
+    interleaved thinking with effort xhigh/max).
+  - OpenAI (API key): inherited temperature and Top P are not sent together with a reasoning effort other than
+    `none`; the run start lists them as not sent.
+  - Sign in with ChatGPT: reasoning levels reported by the model list are checked at run start.
+  - The REAPER-wide context size applies only to Ollama (`num_ctx`) and OpenAI-compatible servers. OpenAI, ChatGPT
+    and Anthropic no longer inherit it as their context window, so a provider-reported window is no longer reduced
+    by it; a project or profile value still applies.
+  - Legacy conversations without a project inherit the REAPER defaults like project runs.
+- **Settings validation and reset:** malformed `thinking` defaults are refused with 422 instead of a 500 or a silent
+  removal of other defaults; an explicit `false` is kept. The central reset changes all projects and profiles in one
+  transaction and changes nothing when it fails.
+- **Efficiency:** the database schema is initialized once per version instead of on every connection, and a run
+  start reads the settings once. Measured on a test database: reading the settings 88 → 3 SQL statements, starting an
+  Ollama project run 1,145 → 40 statements.
+- The prior-run note in the decision context is labelled "Prior run" instead of "Verified prior run".
+- Update note: one additive column (`runs.task_id`) and one marker row in `schema_meta`; existing data stays readable
+  and is not rewritten. Projects that relied on a REAPER-wide context size for a cloud model now use the
+  provider-reported window or REAPER's standard budget; set the window in the project or model profile if needed.
+
 ## 2.8.0 — Global Inference Defaults
 
 - REAPER-wide inference defaults (INF01) under *Einstellungen → Global → Inferenz-Standardwerte*: temperature, Top P,
