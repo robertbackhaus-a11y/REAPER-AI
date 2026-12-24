@@ -3,6 +3,31 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.8.2 — Targeted Autonomy Corrections
+
+Patch release on top of v2.8.1. It corrects three v2.8.1 changes that restricted the model or the user's settings
+beyond what correctness requires; every other v2.8.1 correction stays as it is. No new feature, no new dependency.
+
+- **Context size for cloud models (AC01):** OpenAI, ChatGPT and Anthropic inherit the REAPER-wide context size again,
+  now as a fallback: project → model profile → window reported by the provider → REAPER default → REAPER's internal
+  estimate of 36,000 bytes. A reported window (Anthropic) is no longer reduced by it. When the model's window is not
+  known (REAPER default or internal estimate), REAPER no longer ends the run before the first model call and no
+  longer shortens the task: the request is sent with a one-time `context_budget_warning`, and a real refusal by the
+  provider is reported as before. With a known window (Ollama `num_ctx`, a project or profile window, a reported
+  window) the structured reduction and `context_window_too_small` stay unchanged.
+- **Resuming interrupted tools (AC02):** `background_process` with `action: status` counts as read-only. An MCP tool
+  whose server annotates it `readOnlyHint` or `idempotentHint` is executed again after an interruption instead of
+  being reported as uncertain; its result says that it was repeated and on which hint (`execution:
+  repeated_after_interruption`). Tools without such a hint keep the v2.8.1 protection (`execution: uncertain`, no
+  second execution).
+- **Deliverables and verdict (AC03):** a deliverable given as a URI (`https:`, `mcp:` and similar) is recorded as
+  `unverified` instead of `missing`. A declared `completed` that names missing local files is returned to the model
+  once per run, also when the next answer names a different list. When the model confirms, its `completed` stands
+  (principle E1); the contradiction is kept in the result as `contradictions`. The run is no longer downgraded to
+  `partial`, and `declared_outcome` is no longer written.
+- Update note: no data migration. Projects of OpenAI, ChatGPT and Anthropic without their own context window use the
+  REAPER-wide context size again when one is set.
+
 ## 2.8.1 — Correctness & Reliability
 
 Bugfix release. It brings no new feature and no new dependency and keeps the v2.8.0 inheritance order (project →
