@@ -3,6 +3,53 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.9.0 — Autonomous Quality
+
+Feature release on top of v2.8.2, released on 25 December 2026. A run's result can now say which of its statements are
+backed by which recorded step, and the next task of a task list receives what was left open. Everything is additive
+and optional: no database migration, no new dependency, no additional model call, and the agent's autonomy and the
+completion rules of v2.8.2 are unchanged.
+
+- **Evidence-referenced verification:** a final decision may list `verification_checks`, optional and additive to the
+  unchanged free-text `verification`: each claim with the model's status (`confirmed`, `refuted`, `partial`,
+  `unchecked`, `not_checkable`) and the numbers of the steps that support it. REAPER resolves the cited steps from the
+  run's recorded observations (tool, compact command or path, exit code, execution state, failing tests with "N of M
+  recorded failing tests shown", other diagnostics, file state) and stores them in the result field
+  `verification_checks`.
+- **Model judgement and technical evidence kept apart:** the status stays the model's judgement. REAPER never
+  reclassifies it, never changes the outcome and never treats a failed command as a contradiction (an exit code 1 can
+  confirm a claim such as "invalid input is rejected"); only a cited step that does not exist is marked as a reference
+  error. File state is shown for reads and writes (the file, its hash at that step, later changes in the run and the
+  state at the end); for shell, test, MCP and other steps it is shown as unknown, because the files that influenced
+  them are not recorded. Malformed data is named in `verification_checks_notes` and never blocks a valid final answer;
+  an unknown status is kept as `unrecognized`. REAPER does not judge whether a step supports a claim, and there is no
+  automatic completion barrier.
+- **Improved task handover:** the next task of a task list receives the previous run's claims in the fixed order
+  refuted, partial, unchecked, not_checkable, confirmed, with bounded evidence and the current state of each cited file
+  re-hashed at handover time (same content, changed since the check, unknown). The 6,000-character bound is kept;
+  confirmed claims are dropped first and every drop is counted.
+- **Checks in the run summary:** a new row *Prüfpunkte* shows per claim the model's judgement, the recorded evidence
+  and the file state on separate, neutrally styled lines; the copied summary text contains the same lines. Runs without
+  checks, including all earlier runs, look exactly as before.
+- **Resizable right panel:** the right panel (*Agentenaktivität*) can be resized with the mouse like the left panel: a
+  separator between the central area and the panel, double-click restores the default width, arrow keys change it in
+  steps. Both panels keep their own width independently, and the width is stored in the browser and restored after a
+  reload. The default widths stay the minimum, and the central area keeps its minimum width; collapsing, expanding and
+  the narrow-window layouts are unchanged.
+- **Python environment awareness:** the general working principles of the system prompt gained one principle: prefer
+  project-specific environments for code execution and dependency installation, verify the target environment before
+  installing dependencies (a bare `python` or `pip` may resolve to a shared installation), consider a temporary
+  environment in the workspace or scratch directory when none fits, and avoid unintended changes to shared or
+  unrelated environments while keeping the ability to change them when the task requires it. Background: an
+  evaluation run installed packages into the user-wide Python because the shell inherits REAPER's `PATH` without an
+  activated virtual environment and the workspace had none. No technical isolation: no change to the shell, no
+  interpreter enforcement, no new setting and no restriction of the agent.
+- **Test isolation:** `test_credentials_go_only_to_the_official_endpoint` (`tests/test_openai_provider.py`) now also
+  disables the Windows credential store, as `tests/test_openai_compatible_provider.py` already does; on a machine with
+  a stored OpenAI key it attempted a connection. Test only; the provider code is unchanged.
+- **Limits:** the structured checks are optional, and whether and how well a model uses them is not yet measured; their
+  practical benefit is assessed on regular engineering tasks. Domain-wrong confirmations remain possible.
+
 ## 2.8.2 — Targeted Autonomy Corrections
 
 Patch release on top of v2.8.1. It corrects three v2.8.1 changes that restricted the model or the user's settings
