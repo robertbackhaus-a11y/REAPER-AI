@@ -3,6 +3,25 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.10.0 — Maintainability & Efficiency
+
+Narrow maintenance release on top of v2.9.0, released on 25 December 2026. Nothing the model sees changes: context
+compaction, the system prompt, the working principles and the 6,000-character task handover are unchanged, and so are
+the agent's autonomy, provider and tool behaviour, checkpoint frequency and resume semantics. No database migration, no
+new dependency; no general run-time gain is claimed.
+
+- **Less written data:** each run event is stored once (until now every event was written identically to two tables);
+  existing rows stay readable and the stage-result view of a run returns the same entries as before. A checkpoint now
+  keeps the agent state once instead of twice; resuming, including the protection against repeating an interrupted
+  action, works as before and also with checkpoints written by v2.9.0. In a model-free 30-step comparison the written
+  serialized event and checkpoint payload fell by 41.5 %. This is the payload REAPER writes, not the database size or
+  the physical disk writes. Historical rows are not deleted and the database is not compacted.
+- **One definition of the Ollama defaults:** temperature, top-p, top-k and context length (num_ctx) for new projects come
+  from one place in the code; the values themselves are unchanged.
+- **Open-task list size (S05):** the suspected start failure with many open tasks was not confirmed; the transport of a
+  list above the Windows variable limit is now covered by a regression test. Nothing in the transport changed.
+- **Tests:** six new regression tests; the full Windows suite passes 384 of 384 tests.
+
 ## 2.9.0 — Autonomous Quality
 
 Feature release on top of v2.8.2, released on 25 December 2026. A run's result can now say which of its statements are
