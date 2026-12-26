@@ -3,6 +3,34 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.10.1 — Prompt Cache Efficiency
+
+Targeted efficiency release on top of v2.10.0, released on 26 December 2026. Nothing the model sees changes: system
+prompt, run context, current state, history, compaction, handover, thinking, context window, agent autonomy and tools
+are unchanged. No database migration, no new dependency, no new GUI setting.
+
+- **Ollama adapter default `num_batch: 2048`:** every Ollama chat request now carries `num_batch: 2048` (Ollama's own
+  default is 512); the value actually sent is recorded with the run's parameters and the request evidence.
+- **Override per project and model profile:** a project or a connection/model profile sets `num_batch` in its
+  `provider_options` (integer 32–8,192; the project value wins). `{"num_batch": 512}` restores the previous behaviour.
+  Saving a project or model profile in the web UI keeps a value set through the API.
+- **Better prompt-cache reuse for hybrid recurrent models:** such models (for example Qwen4) can reuse Ollama's prompt
+  cache only from checkpoints stored near the end of each prompt. REAPER replaces the current-state block at the end of
+  every request; when it was longer than the batch size of 512 tokens, the next request re-evaluated most of the
+  history. With 2,048 the cache is reused up to shortly before that block.
+- **Measured in a DEV comparison (Qwen4, 65,536-token context):** about 79 % fewer newly evaluated prompt tokens per
+  model call (median 4,200 instead of 19,821 for prompts above 20,000 tokens) and about 81 % shorter median prompt
+  evaluation (0.70 s instead of 3.59 s), compared with historical runner logs. Calls after a context compaction still
+  evaluate the rewritten history.
+- **Cost:** about 1 GB more VRAM in the qualified Qwen4 scenario (larger runner buffers). Changing the value reloads the
+  Ollama runner once; other clients that use the same model with a different batch size cause a reload on each switch.
+- **Estimated effect:** about 10–14 % shorter total local run time, estimated from historical runner logs; not yet
+  confirmed in production. No performance statement is made for other models; pure-attention models already reused
+  their cache and mainly see the higher VRAM use. Model outputs are not guaranteed to be numerically identical to v2.10.0.
+- **Qualification:** the fingerprint of the LLM qualification suite records `num_batch` among the effective parameters;
+  fingerprints of earlier versions therefore differ.
+- **Tests:** eight new regression tests; full Windows suite 392/392.
+
 ## 2.10.0 — Maintainability & Efficiency
 
 Narrow maintenance release on top of v2.9.0, released on 25 December 2026. Nothing the model sees changes: context
