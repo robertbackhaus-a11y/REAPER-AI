@@ -3,6 +3,33 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.10.3 — Planning Order Revision & Management
+
+Planning orders can be corrected in their planning chat and managed in the task list (PL01, ROADMAP section 9zg),
+released on 27 December 2026. Two added database columns, filled once at the first start; no new dependency, no new
+setting; agent autonomy unchanged.
+
+- **Correct a plan in its planning chat:** a message in the chat of a planning order now reaches the order: the model
+  sees its title, text and tasks and may correct the title and order text and change, add, remove or reorder the tasks
+  that never started. Questions change nothing. Started tasks, other planning orders and the task list stay as they
+  are, and nothing starts automatically.
+- **Status line in the planning chat:** every answer there is followed by REAPER's own line of what was actually saved
+  (*Planung geändert* with the changes, or *Planung unverändert*), including changes that could not be applied and why.
+- **Repository deviations visible:** deviations between the order and the repository that the model reports (for
+  example a version that does not exist yet) appear in the chat after the planning run and after a correction.
+- **Manage planning orders:** each planning order in *Aufgaben* has a „⋯“ menu with *Planungschat öffnen*,
+  *Umbenennen*, *Bearbeiten* and *Löschen*. When editing the order text, *Speichern und Aufgaben abgleichen* saves it
+  and runs a sync in the planning chat that changes, adds or removes never-started tasks to match the new text;
+  *Nur speichern* only updates the "Overall goal" line of open tasks, without a model call. Deleting removes the order
+  with all its tasks and keeps chat and run history.
+- **Long texts stay intact:** a task or order text that the model could see only shortened is never replaced by text
+  written from that excerpt; the status line names it, and it can still be edited by hand.
+- **Planning results survive an API stop:** a completed planning run or correction whose result was not saved because
+  the API stopped is applied once at the next start. A deleted planning order is never created again by a run that
+  was still active.
+- Database: two added columns (`planning_orders.conversation_id`, `runs.plan_applied_at`), filled once for existing
+  data; no other migration.
+
 ## 2.10.2 — Lifecycle & Reliability Fixes
 
 Targeted correction release on top of v2.10.1 from the QA02 code-quality audits (points 1–7 of the consolidated list;
