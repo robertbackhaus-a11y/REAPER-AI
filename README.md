@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.10.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.1) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.10.2](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.2) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
 ![REAPER-AI task workspace with planning orders, task status, attempts and per-task actions](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.4.0-task-workspace.png)
 
@@ -35,7 +35,7 @@ Normal REAPER-AI runs operate with the permissions of the initiating OS user. **
 
 ## Capabilities
 
-The following capabilities are available in the published v2.10.1 product. Where a capability has narrower practical validation, this is noted below.
+The following capabilities are available in the published v2.10.2 product. Where a capability has narrower practical validation, this is noted below.
 
 | Area | Capability |
 | --- | --- |
@@ -213,10 +213,10 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.10.1 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.1)). Compare the installer's SHA-256 digest with that file before running it:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.10.2 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.2)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.10.1.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.10.2.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: installation, update and uninstall. Versions up to v1.9.0 used the wheel procedure described in their tagged README.
@@ -331,15 +331,16 @@ The operational installation is made with the Windows installer (from v2.0.0 on)
 
 The data directory contains the SQLite database (`reaper-ai.sqlite3`), MCP definitions, optional local model-pricing data, the chat workspace and `tmp` for the agent's helper files. Run process logs go to `logs` beside `data` in an installation (`C:\tools\Reaper-AI\logs`), otherwise to `logs` inside the data directory; before v1.9.0 they were written to `%TEMP%`. Nothing in these folders is deleted automatically. Supported stored credentials on Windows are kept separately in Windows Credential Manager. Qualification results stay in `%LOCALAPPDATA%\REAPER-AI\qualification` (or `REAPER_QUAL_RESULTS`), outside the folders the test account can read.
 
-On Windows, updates run through the installer of the new version (v2.0.0 and later): it stops REAPER-AI, copies the database and `mcp.json` to `backup\update-<version>-<date>`, replaces the program files (`runtime`, `.venv`) and keeps `data`, `logs` and `backup`. Releases may include database migrations; consult the release-specific notes before rollback. An update never changes an existing `mcp.json`; to keep HTTP cookies across `fetch` calls after updating from a version before v2.5.0, add `"session": "run"` to the existing `fetch` entry with the documented one-line step in the operations reference (it respects an explicit session mode and writes a backup). Qualification users should additionally recheck test-account isolation and tooling after an update.
+On Windows, updates run through the installer of the new version (v2.0.0 and later): it stops REAPER-AI, copies the database and `mcp.json` to `backup\update-<version>-<date>` (since v2.10.2 a failed copy stops the update before anything is replaced), replaces the program files (`runtime`, `.venv`) and keeps `data`, `logs` and `backup`. Releases may include database migrations; consult the release-specific notes before rollback. An update never changes an existing `mcp.json`; to keep HTTP cookies across `fetch` calls after updating from a version before v2.5.0, add `"session": "run"` to the existing `fetch` entry with the documented one-line step in the operations reference (it respects an explicit session mode and writes a backup). Qualification users should additionally recheck test-account isolation and tooling after an update.
 
 ## Project status and roadmap
 
-Status verified for the v2.10.1 release.
+Status verified for the v2.10.2 release.
 
 | Revision | Status | Scope |
 | --- | --- | --- |
-| [v2.10.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.1) | Latest published release (Windows installer only) | Prompt cache efficiency: Ollama requests carry `num_batch: 2048` (override per project or model profile, `512` restores the previous behaviour), so hybrid recurrent models such as Qwen4 reuse their prompt cache instead of re-evaluating most of the history; in a DEV comparison with Qwen4 about 79 % fewer newly evaluated prompt tokens and about 81 % shorter median prompt evaluation, about 1 GB more VRAM; the total run-time effect (estimated 10–14 %) is not yet confirmed in production and no statement is made for other models |
+| [v2.10.2](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.2) | Latest published release (Windows installer only) | Lifecycle and reliability fixes from the QA02 code-quality audits: a completed task is not run again after an API stop (completion and proposed task changes saved together), long tasks start and resume on Windows (the engine reads the stored task by run ID), runs that failed after the provider retries can be resumed, run events of runs cut off by an API stop are imported at the next start, a failed first checkpoint ends the run as failed, task handover stays within its planning order, and the installer stops before replacing program files when its data backup fails; no migration, agent autonomy unchanged |
+| [v2.10.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.1) | Previous release (Windows installer only) | Prompt cache efficiency: Ollama requests carry `num_batch: 2048` (override per project or model profile, `512` restores the previous behaviour), so hybrid recurrent models such as Qwen4 reuse their prompt cache instead of re-evaluating most of the history; in a DEV comparison with Qwen4 about 79 % fewer newly evaluated prompt tokens and about 81 % shorter median prompt evaluation, about 1 GB more VRAM; the total run-time effect (estimated 10–14 %) is not yet confirmed in production and no statement is made for other models |
 | [v2.10.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.0) | Previous release (Windows installer only) | Maintainability and efficiency: each run event stored once and checkpoints without a second copy of the agent state (41.5 % less serialized event and checkpoint payload in a deterministic comparison run, not a database-size or run-time claim), one definition of the Python defaults for Ollama, the Windows transport of large open-task lists covered by a regression test; historical data and checkpoint compatibility preserved, nothing the model sees changed |
 | [v2.9.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.9.0) | Previous release (Windows installer only) | Autonomous quality: optional evidence-referenced verification (claims with the model's status and the recorded exit codes, failing tests and file state of the cited steps, judgement and evidence kept apart), open claims carried into the next task's handover with the current state of cited files, checks in the run summary, independently resizable right panel, a working principle for project-specific Python environments; additive and backward compatible, no additional model call, agent autonomy unchanged; actual use by models is assessed in regular operation |
 | [v2.8.2](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.8.2) | Previous release (Windows installer only) | Targeted autonomy corrections: REAPER-wide context size again a fallback for cloud models, no run end and no task shortening when the model's window is unknown, read-only or idempotent MCP tools and `background_process status` repeated after an interruption (named in the result), external deliverables marked unverified, the model's confirmed verdict kept with the contradiction recorded |
@@ -362,7 +363,7 @@ Status verified for the v2.10.1 release.
 
 ### Development direction
 
-v2.10.1 (Prompt Cache Efficiency) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
+v2.10.2 (Lifecycle & Reliability Fixes) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
 
 The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The development roadmap records work packages, decisions and historical acceptance.
 

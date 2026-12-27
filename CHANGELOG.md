@@ -3,6 +3,38 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.10.2 — Lifecycle & Reliability Fixes
+
+Targeted correction release on top of v2.10.1 from the QA02 code-quality audits (points 1–7 of the consolidated list;
+ROADMAP section 9zf), released on 27 December 2026. No database
+migration, no new dependency, no new setting; the agent's autonomy, prompts, tools and provider behaviour are unchanged.
+
+- **A completed task is no longer run twice (QA02 X-F01):** if the API stopped after saving a task's finished run but
+  before recording the task, the next start marked the task failed and *Fortsetzen* ran it again. Now the task receives
+  the run's recorded outcome at the next start (completed with its proposed task changes, or failed), and the list
+  continues with the next task. The task's completion and the task changes its run proposed are saved in one
+  transaction, and so are a planning run's tasks.
+- **Long tasks start on Windows (QA02 C-F01, X-F03):** the API passes the run ID instead of the task text to the
+  supervisor and the engine, which reads the stored task. Tasks above about 32,500 characters failed with
+  `WinError 206` before; a 40,000-character task now starts and resumes. `python -m reaper_ai.engine --task …` and
+  `python -m reaper_ai.supervisor --task …` work as before.
+- **Resume after a model-server outage (QA02 C-F02):** a run that still failed after the three retries for temporary
+  provider failures ends as `failed` with cause `provider_unavailable` and can be resumed from its checkpoint (before,
+  it was not resumable). Retry count and delays are unchanged.
+- **Run history survives an API stop (QA02 C-F03):** the structured events of a run whose API ended during the run, or
+  after the run ended but before its events were stored, are imported from its log at the next start, once and without
+  duplicates; each recovery writes its own log instead of overwriting the previous recovery log.
+- **A failed first checkpoint is reported (QA02 X-F02):** when the checkpoint after the preparation step cannot be
+  saved, the run ends as `failed` with the storage error before any model call; before, the following decision could
+  turn it into a success.
+- **Task handover within a planning order (QA02 X-F04):** a task receives the handover of the previous completed task of
+  its own planning order (tasks without an order: of the previous one without an order). Before, the first task of an
+  order could receive another order's result.
+- **Installer stops on a failed backup (QA02 X-F09):** Setup checks the creation of the backup folder and every copy and
+  stops with the failed path before replacing program files.
+- **Tests:** 17 new regression tests (15 of them fail on the code before the respective correction, two cover the
+  installer script); full Windows suite 409/409.
+
 ## 2.10.1 — Prompt Cache Efficiency
 
 Targeted efficiency release on top of v2.10.0, released on 26 December 2026. Nothing the model sees changes: system
