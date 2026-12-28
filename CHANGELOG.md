@@ -3,6 +3,23 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.10.4 — Reasoning Effort and Top K for OpenAI-compatible servers
+
+Optional reasoning effort and Top K for the OpenAI-compatible provider (OC01, ROADMAP section 9zh), released on
+28 December 2026. No database migration, no new dependency; existing projects, connections and inference parameters
+are unchanged.
+
+- **Reasoning Effort and Top K for OpenAI-compatible servers:** projects and model profiles of an OpenAI-compatible
+  connection can set `reasoning_effort` (`none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and `top_k`
+  (integer, −1 or more). Both are sent only when set; an empty field sends nothing and the server's own setting applies.
+  `0` and `off` are values. Useful for Basalt, LM Studio, llama.cpp and vLLM; checked against Basalt 0.11.0, where a
+  value in the request overrides the server configuration.
+- **REAPER default for the reasoning effort:** *Global → Inferenz-Standardwerte* has a new field
+  *OpenAI-kompatibel: Reasoning Effort*; the central reset of *Thinking / Reasoning* includes it. The shared *Top K*
+  default stays Ollama-only, so existing OpenAI-compatible projects send exactly what they sent before.
+- **Run information:** the effective values are recorded with the run (`model_options`) and with each model call, like
+  the other inference parameters.
+
 ## 2.10.3 — Planning Order Revision & Management
 
 Planning orders can be corrected in their planning chat and managed in the task list (PL01, ROADMAP section 9zg),
