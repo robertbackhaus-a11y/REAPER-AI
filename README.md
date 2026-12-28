@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.10.3](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.4) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.10.5](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.5) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
 ![REAPER-AI task workspace with planning orders, task status, attempts and per-task actions](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.4.0-task-workspace.png)
 
@@ -35,7 +35,7 @@ Normal REAPER-AI runs operate with the permissions of the initiating OS user. **
 
 ## Capabilities
 
-The following capabilities are available in the published v2.10.4 product. Where a capability has narrower practical validation, this is noted below.
+The following capabilities are available in the published v2.10.5 product. Where a capability has narrower practical validation, this is noted below.
 
 | Area | Capability |
 | --- | --- |
@@ -213,10 +213,10 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.10.4 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.4)). Compare the installer's SHA-256 digest with that file before running it:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.10.5 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.5)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.10.4.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.10.5.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: installation, update and uninstall. Versions up to v1.9.0 used the wheel procedure described in their tagged README.
@@ -244,11 +244,11 @@ The public distribution provides the Windows installer, published with its check
 
 The provider abstraction makes the inference backend interchangeable without constructing a new agent workflow. It does not imply identical capabilities or equal practical validation across providers.
 
-**Define globally, select per project, override only where needed.** Since v1.7.0 a connection represents a provider instance with a name, endpoint and authentication mode. Several connections of one provider type can coexist. Each project selects its connection and model. Parameter resolution works per parameter: an explicit project value, else the connection/model profile, else the REAPER-wide default (since v2.8.0), else the provider or model default. General instructions are combined with project instructions, with the project taking precedence. A run records its effective configuration; recovery does not silently substitute another model, endpoint or account.
+**Define globally, select per project, override only where needed.** Since v2.10.5 a configuration holds everything for one model server: provider type, name, endpoint, authentication, model and all inference parameters (for example "Ollama" and "Basalt" as an OpenAI-compatible server). Several configurations of one provider type can coexist. Each project selects its configuration and model. Parameter resolution works per parameter: an explicit project value, else the configuration, else the provider or model default. General instructions are combined with project instructions, with the project taking precedence. A run records its effective configuration; recovery does not silently substitute another model, endpoint or account.
 
 Common model parameters include temperature, sampling settings, context length and reasoning settings where supported.
 
-**Global inference defaults (since v2.8.0).** *Einstellungen → Global → Inferenz-Standardwerte* holds REAPER-wide defaults for temperature, Top P, Top K, context size and max output tokens, and thinking/reasoning per provider type with that provider's own values (since v2.10.4 also the reasoning effort of OpenAI-compatible servers, which together with Top K can be set per project and model profile and is sent only when set). Every project and model profile that does not set a parameter itself inherits it; each provider receives only what it supports. Every parameter field shows its origin (*Projekt*, *Modellprofil*, *REAPER-Standard*, *Standard*) and can be reset to inheritance on its own; a deliberate central reset returns one parameter to inheritance in all projects and model profiles after a confirmation. Nothing is changed on update: projects from before v1.7.0 keep their own values until they are reset. For cloud models the context size default is a fallback since v2.8.2: the window of the project, the model profile or the provider comes first. Since v2.8.1 an inherited output limit above the model's reported limit is lowered to it instead of blocking the run. Details in the operations reference. The documented local reference model is `qwen3.8-q5:latest`; the Qwen4 profile used for the practical examples below is a separate evaluated configuration. Neither is required.
+**Configurations (since v2.10.5).** *Einstellungen → Global → Konfigurationen* shows one card per configuration with endpoint, key, connection check and *Modell und Parameter*: the model and every parameter of its provider type (temperature, Top P, Top K, context size, thinking or reasoning effort, max tokens, model call timeout). One configuration is the default for new projects. Every parameter field in a project shows its origin (*Projekt*, *Konfiguration*, *Standard*) and can be reset on its own; a deliberate central reset returns one parameter to the configuration in all projects after a confirmation. Configuration values a model reports as unsupported are left out and named in the run information; explicit project values are refused. The update migrates connection profiles and the former REAPER-wide inference defaults (v2.8.0–v2.10.4) into the configurations once, so every project keeps its effective values. Details in the operations reference. The documented local reference model is `qwen3.8-q5:latest`; the Qwen4 profile used for the practical examples below is a separate evaluated configuration. Neither is required.
 
 See the provider configuration reference and historical model evaluations for concrete settings, compatibility details and evidence.
 
@@ -335,11 +335,12 @@ On Windows, updates run through the installer of the new version (v2.0.0 and lat
 
 ## Project status and roadmap
 
-Status verified for the v2.10.4 release.
+Status verified for the v2.10.5 release.
 
 | Revision | Status | Scope |
 | --- | --- | --- |
-| [v2.10.4](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.4) | Latest published release (Windows installer only) | Reasoning effort and Top K for OpenAI-compatible servers (for example Basalt, LM Studio, llama.cpp, vLLM): both optional per project and model profile, the reasoning effort also as REAPER default; sent only when set, so the server's own setting applies otherwise; `off` and `0` are values; existing projects unchanged, no migration |
+| [v2.10.5](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.5) | Latest published release (Windows installer only) | Configurations: one named configuration per model server (for example Ollama and Basalt) with endpoint, key, model and all inference parameters; one is the default for new projects; projects select a configuration and override single values; replaces connection model profiles and REAPER-wide inference defaults; a one-time migration keeps the effective values of every project |
+| [v2.10.4](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.4) | Previous release (Windows installer only) | Reasoning effort and Top K for OpenAI-compatible servers (for example Basalt, LM Studio, llama.cpp, vLLM): both optional per project and model profile, the reasoning effort also as REAPER default; sent only when set, so the server's own setting applies otherwise; `off` and `0` are values; existing projects unchanged, no migration |
 | [v2.10.3](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.3) | Previous release (Windows installer only) | Planning order revision and management: a message in a planning order's chat can correct the order's title and text and change, add, remove or reorder tasks that never started, with a status line of what REAPER actually saved; planning orders can be renamed, edited (with an optional sync run that aligns the open tasks with the new text) and deleted with their tasks; repository deviations reported by the model are shown; a completed planning run whose tasks were not created because the API stopped is applied at the next start; two added database columns, agent autonomy unchanged |
 | [v2.10.2](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.2) | Previous release (Windows installer only) | Lifecycle and reliability fixes from the QA02 code-quality audits: a completed task is not run again after an API stop (completion and proposed task changes saved together), long tasks start and resume on Windows (the engine reads the stored task by run ID), runs that failed after the provider retries can be resumed, run events of runs cut off by an API stop are imported at the next start, a failed first checkpoint ends the run as failed, task handover stays within its planning order, and the installer stops before replacing program files when its data backup fails; no migration, agent autonomy unchanged |
 | [v2.10.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.1) | Previous release (Windows installer only) | Prompt cache efficiency: Ollama requests carry `num_batch: 2048` (override per project or model profile, `512` restores the previous behaviour), so hybrid recurrent models such as Qwen4 reuse their prompt cache instead of re-evaluating most of the history; in a DEV comparison with Qwen4 about 79 % fewer newly evaluated prompt tokens and about 81 % shorter median prompt evaluation, about 1 GB more VRAM; the total run-time effect (estimated 10–14 %) is not yet confirmed in production and no statement is made for other models |
@@ -365,7 +366,7 @@ Status verified for the v2.10.4 release.
 
 ### Development direction
 
-v2.10.4 (Reasoning Effort and Top K for OpenAI-compatible servers) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
+v2.10.5 (Configurations) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
 
 The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The development roadmap records work packages, decisions and historical acceptance.
 

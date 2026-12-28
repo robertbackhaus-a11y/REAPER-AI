@@ -3,6 +3,35 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.10.5 — Configurations
+
+Named configurations replace connections, model profiles and REAPER-wide inference defaults (CFG06, ROADMAP section
+9zi), released on 28 December 2026. One automatic data migration at the first start keeps the effective values of every
+project; no new table, column or dependency.
+
+- **One configuration per model server:** *Einstellungen → Global → Konfigurationen* lists configurations such as
+  "Ollama" or "Basalt" (type OpenAI-compatible). Each holds everything in one place: endpoint and credential, the model,
+  and all inference parameters (temperature, Top P, Top K, context size, thinking/reasoning, max tokens, model call
+  timeout), edited and saved together under *Modell und Parameter*. Several configurations per server are possible.
+- **Default for new projects:** one configuration is marked *Standard für neue Projekte* (button *Als Standard für neue
+  Projekte* on every other one). A new project starts with its model and its values.
+- **In the project:** *Konfiguration und Modell* selects the configuration; switching takes over its model. Every
+  parameter field shows **Konfiguration** (inherited, value as placeholder) or **Projekt** (own value, with ↺); empty
+  fields use the configuration's value, else the provider default. `0` and `off` stay values.
+- **Simpler resolution:** project value → configuration → provider or model default. The separate model profiles per
+  model and the *Inferenz-Standardwerte* section are gone; Top K now works the same for every provider that has it.
+  Configuration values a model reports as unsupported (for example `think` for a model without thinking) are left out
+  and named in the run information, like the former REAPER defaults; explicit project values are still refused.
+- **Migration with unchanged effective values:** each connection becomes a configuration with its default model (else
+  the model most of its projects use) and that model's profile on top of the former REAPER defaults of its provider
+  type. When the projects of one connection use several models, each further model gets its own configuration
+  ("Ollama · gemma") with the same endpoint and credential, and those projects move to it. The stored v2.10.4 data stay
+  for a rollback. The central reset (*Projektwerte zentral zurücksetzen*) now affects projects only.
+- **API:** `PUT /provider-instances/{id}/configuration` with `{"model", "parameters"}` replaces
+  `PUT /provider-instances/{id}/model-parameters`; connections report `model` and `parameters` instead of
+  `model_parameters`. `GET /app-settings` no longer reports `inference_defaults`; `PUT /provider-defaults` without
+  `model` keeps the configuration's model.
+
 ## 2.10.4 — Reasoning Effort and Top K for OpenAI-compatible servers
 
 Optional reasoning effort and Top K for the OpenAI-compatible provider (OC01, ROADMAP section 9zh), released on
