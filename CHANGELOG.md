@@ -3,6 +3,70 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.10.8 — Status of OpenAI-compatible servers
+
+The Windows installer includes the status indicator below and the improvements from 2.10.6 and 2.10.7.
+
+- **Header chip for OpenAI-compatible servers:** besides OpenAI, Anthropic and Ollama the header now shows
+  *OpenAI-compatible* (for example Basalt) with the same check as the other chips: the connection's model list, no
+  generation, every five minutes and after every change; the tooltip names each configuration and its result.
+- **Only configurations in use count:** an OpenAI-compatible configuration counts when the default or a project uses
+  it, so the built-in one without a server (port 1234) no longer turns the chip red; without one in use there is no
+  chip. The chips are checked again when the project list is loaded.
+
+## 2.10.7 — Context Overflow Recovery
+
+Included in the 2.10.8 public installer. Runs can recover when a provider rejects a request that exceeds its context window.
+
+- **Safety margin in the context budget (AB14 a):** a known window is budgeted as (window − output reserve) × bytes
+  per token × 0.95. The 5 % cover several times the deviation measured in BENCH04 (0.2 % of the window, about 0.6 %
+  in density) and cost about 2,700 tokens of input room at 65,536 / 12,288; compaction starts correspondingly
+  earlier. An explicit byte budget (`REAPER_MODEL_CONTEXT_CHARS`) and the 36,000-byte fallback are unchanged.
+- **One recovery on a context overflow (AB14 b):** when the provider refuses a decision request as larger than the
+  context window (`context_overflow`), the engine lowers the run's bytes-per-token value by 15 %, builds the request
+  again (history compacted to the smaller budget) and sends it once. A second refusal ends the run with
+  `context_overflow` as before, its message naming the attempt. Event `context_overflow_recovery` with `retrying`
+  (budget before and after), `recovered` or `failed`. Other provider errors are unchanged; no tokenizer, no
+  automatic `max_tokens` change, nothing provider-specific.
+- **Margin only where it fits:** when the window holds the minimal decision request (system contract, task and state)
+  only without the margin (for example Ollama `num_ctx` 8,192 with a task that must be shortened), the run uses the
+  budget without margin instead of ending with `context_window_too_small`; one `context_budget_warning` with
+  `margin_skipped` names it, and a refusal is caught by the one resend. The smallest usable window is unchanged.
+
+## 2.10.6 — Agent Completion & Inference Reliability
+
+Included in the 2.10.8 public installer. The update adds two nullable columns to `provider_calls` to record reasoning-budget information.
+
+- **Reasoning budget recorded (AB06 stage 1):** the OpenAI-compatible provider keeps the server's
+  `usage.completion_tokens_details.reasoning_wrap_up` (Basalt: `budget` or `loop`) as `reasoning_wrap_up` and derives the
+  provider-neutral `reasoning_budget_reached` (true only for `budget`). A missing field stays unknown, never false; OpenAI,
+  Anthropic and Ollama report nothing equivalent and stay unmapped. Both values are stored per provider call
+  (`provider_calls.reasoning_wrap_up`, `reasoning_budget_reached`), sent with `model_activity` and `model_thinking`,
+  recorded in the step's Decision Trace (`context.reasoning`) and counted in the run usage
+  (`reasoning_budget_reached_calls`). The run panel shows *Reasoning-Budget erreicht in N Aufruf(en)*; the thinking view
+  marks such a step.
+- **One-off budget note (AB06 stage 2):** a valid decision whose thinking the server ended at its budget is used as sent;
+  the next decision request carries one short note in `CURRENT STATE.work_state.feedback` (not in the system prompt, not
+  in the history, not in the request after that).
+- **Cause on a cut answer (AB06 stage 3):** an answer cut at the output limit (`finish_reason` `length`, OpenAI
+  `max_output_tokens`, Anthropic `max_tokens`) goes through the existing invalid-output recovery with its cause and what
+  to do instead (shorter decision, content in smaller write steps or by a script, smaller steps). No retry of the same
+  request, no budget change.
+- **Partial final checked once (AB05):** a final with outcome `partial` while plan items are `open` or `in_progress` and
+  more run time remains than the low-time boundary (max(120 s, 20 % of the engine working time)) goes back once per run
+  through the AC03 feedback path, naming the open items and the remaining seconds. The next final is accepted as sent.
+  When the same call also ended its thinking at the budget, both notes form one message.
+- **HTTP tool choice and shell quoting (AB01):** when an MCP tool with `url`, `method` and `json` arguments is active
+  (REAPER's fetch server), the RUN CONTEXT recommends it for HTTP requests with a JSON body (`http_requests`); the fetch
+  description names `json` as the way to send a JSON body. The shell description now states `$` expansion inside double
+  quotes (PowerShell and `/bin/sh`) and recommends single quotes, files or quoted here-strings.
+- **Model identity (AB04):** the RUN CONTEXT names model, provider type and configuration as separate values (`model_identity`: `model`, `provider`, `configuration`), with one short note that `model` is the model name alone.
+- **Cut fetch results say so (AB09):** a fetch page longer than the 12,000 characters an observation keeps used to be
+  cut in the middle, while fetch's own result still claimed the page was complete. Such a page now keeps its first
+  12,000 characters, and its `truncated` note names the range kept, the total length and the `start_index` of the rest,
+  plus the advice to use `max_chars` 12,000 or less. Single fetch results and `fetch_batch` items alike; other tool
+  output keeps its head/tail cut. Nothing larger enters the context than before.
+
 ## 2.10.5 — Configurations
 
 Named configurations replace connections, model profiles and REAPER-wide inference defaults (CFG06, ROADMAP section
