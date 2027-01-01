@@ -3,6 +3,31 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.12.1 — Maintenance
+
+Released on 1 January 2027. Less stored and repeated data, fewer process starts. No new dependency, setting or tool. An existing
+database gets four derived columns and one index at the first start; nothing is deleted or rewritten, older checkpoints
+continue, and v2.12.0 can use the database and the checkpoints again after a rollback.
+
+- **Task list (ME07).** The query the web interface sends every 3 seconds took about 90 ms for a project with 51 tasks
+  and 99 attempts and takes about 5 ms: one database connection per request, and the status fields of an attempt come
+  from an index instead of the complete stored results. SQLite derives the fields, so they follow every change of a run.
+- **Conversations (ME08).** The result in a chat message no longer repeats the tool history; it carries the number of
+  steps (`checks_count`). `GET /conversations/{id}` shortens older messages and all runs but the last in the same way
+  (3.3 MB became 0.2 MB in the largest production conversation). The complete result stays with the run
+  (`GET /runs/{run_id}`).
+- **Checkpoints (ME09).** A checkpoint stores the observations once instead of twice.
+- **Finished runs (ME10).** The server drops a run from memory once it is stored. The log of a finished run is read from
+  its file, also after a restart, as long as the file exists.
+- **File search (TI03).** `list_files`, `search_text` and the repository index share one walker that asks Git once per
+  repository and folder level, and not at all outside of repositories (a folder with 7,700 subfolders: about 1 s instead
+  of 37 s). A search across several repositories now follows the ignore rules of each of them. The index no longer
+  follows directory junctions, like the file tools.
+- **Long shell output (ME11).** Output is read in blocks; REAPER keeps its beginning and end and still reports errors
+  from the middle (105 MB of output: about 6 MB of memory instead of over 200 MB).
+- **Corrections (ME12).** `replace_symbol` with an empty source leaves no empty line; cancelling a run calls `taskkill`
+  by its full path.
+
 ## 2.12.0 — Reliable Changes
 
 Released on 1 January 2027. Syntax diagnostics after changes (OC-LSP1, first part), a clearer write-tool contract

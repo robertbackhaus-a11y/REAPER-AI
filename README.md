@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.12.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.12.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.12.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.12.1) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
 ![REAPER-AI task workspace with planning orders, task status, attempts and per-task actions](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.4.0-task-workspace.png)
 
@@ -35,7 +35,7 @@ Normal REAPER-AI runs operate with the permissions of the initiating OS user. **
 
 ## Capabilities
 
-The following capabilities are available in the published v2.12.0 product. Where a capability has narrower practical validation, this is noted below.
+The following capabilities are available in the published v2.12.1 product. Where a capability has narrower practical validation, this is noted below.
 
 | Area | Capability |
 | --- | --- |
@@ -213,10 +213,10 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.12.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.12.0)). Compare the installer's SHA-256 digest with that file before running it:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.12.1 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.12.1)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.12.0.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.12.1.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: installation, update and uninstall. Versions up to v1.9.0 used the wheel procedure described in their tagged README.
@@ -335,11 +335,12 @@ On Windows, updates run through the installer of the new version (v2.0.0 and lat
 
 ## Project status and roadmap
 
-Status verified for the v2.12.0 release.
+Status verified for the v2.12.1 release.
 
 | Revision | Status | Scope |
 | --- | --- | --- |
-| [v2.12.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.12.0) | Latest published release (Windows installer only) | Reliable Changes: a write that leaves a Python, JSON or TOML file unparsable shows the syntax error in the tool result; write tools accept arguments written beside `args`, replace a wrongly copied file hash with the observed one, report a missing patch text as such and accept a patch of an unread file when its expected text is unique; browser tool lines show allowed values, types and list fields; no data change |
+| [v2.12.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.12.1) | Latest published release (Windows installer only) | Maintenance: the task list answers in about 5 ms instead of 90 ms, conversations and checkpoints no longer store the tool history twice, finished runs leave memory, file searches ask Git once per repository and folder level, long shell output is read in blocks; four derived columns and one index are added to the database, nothing is deleted |
+| [v2.12.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.12.0) | Previous release (Windows installer only) | Reliable Changes: a write that leaves a Python, JSON or TOML file unparsable shows the syntax error in the tool result; write tools accept arguments written beside `args`, replace a wrongly copied file hash with the observed one, report a missing patch text as such and accept a patch of an unread file when its expected text is unique; browser tool lines show allowed values, types and list fields; no data change |
 | [v2.11.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.11.1) | Previous release (Windows installer only) | Loaded Assignment Parts: an answer from a source the task names (a URL fetched with GET or a local file named in the task and not changed by the run) stays whole through context compaction, within a quarter of the history budget; another query or page is never mistaken for a repetition, the prompt cache stays valid between compactions, and answers left out are listed in the run's events; no data change |
 | [v2.11.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.11.0) | Previous release (Windows installer only) | Context Management: requests stay stable between decisions so a server's prompt cache can reuse them (with Qwen4 on Basalt about 94 % of the input from the cache instead of 8 %), the context budget follows the input tokens the provider reports, and compaction keeps the order, the work state and whole list items and marks every cut with its source; no data change |
 | [v2.10.9](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.9) | Previous release (Windows installer only) | Correctness, Lifecycle & Index Efficiency: complete handover between the tasks of a planning order, task changes that keep the original requirements, a comparison with the overall goal in the last task, more reliable run start and task list, a faster repository index, HTML and SVG files as downloads; one small additive data change, applied at the first start |
@@ -371,7 +372,7 @@ Status verified for the v2.12.0 release.
 
 ### Development direction
 
-v2.12.0 (Reliable Changes) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
+v2.12.1 (Maintenance) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
 
 The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The development roadmap records work packages, decisions and historical acceptance.
 
