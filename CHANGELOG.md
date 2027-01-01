@@ -3,6 +3,30 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.14.0 — Combined Tools & Undo
+
+Released on 1 January 2027. Fewer tools for reading and searching, and taking back the file changes of a run. No
+data change; earlier runs and checkpoints stay readable and resumable.
+
+- **One read tool (TI02).** `read_file` reads a whole file, a line range, one definition (`symbol`) or a file's
+  outline (`outline`), and with `targets` up to eight places in one call. A cut read names the lines that are missing
+  (`not_shown`).
+- **One search tool (TI02).** `search_text` names the definition a hit is in and shows the source of a definition
+  whose name was searched. `find` asks the repository index, or the running C# language server: `definition`,
+  `references`, `imports`, `importers`.
+- **Smaller tool catalog (TI02).** The model is offered 15 built-in tools instead of 23. `read_file_range`, `read_symbol`
+  and the `index_*` tools are no longer offered, but recorded runs that used them still resume. That this saves steps
+  in practice is not shown yet.
+- **Undo for a run's file changes (OC-UNDO).** *Änderungen zurücknehmen* in the Diff view of a task shows what the run
+  changed and by whom, restores the chosen files byte for byte to their state before the run, including uncommitted
+  work, and never overwrites later changes. The undo can be reversed. The Git repository is only read; commits stay.
+- **Settings.** Retention (30 days) and size limits (10 MB per file, 200 MB per run) of the saved file states under
+  *Einstellungen → Global → Allgemein*. They never restrict a run; 0 days switches the saving off.
+- **Model runs.** Three runs of Airbench V1 (no vision) with Qwen4 on a local server solved 29, 30 and 29 of 30
+  challenges in 3:45, 4:42 and 4:29 minutes; both misses were mistakes in programs the model wrote. The combined
+  read tool was used in two of the three runs. Every run gets other challenge instances, so the times do not prove a
+  gain from this version.
+
 ## 2.13.0 — Semantic Code Intelligence
 
 Released on 1 January 2027. Optional C# language server (Roslyn) for compiler errors after changes and for
