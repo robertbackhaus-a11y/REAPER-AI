@@ -3,6 +3,27 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.11.0 — Context Management
+
+Released on 1 January 2027. Delivery 1 of OC-CTX1. No data change, no new dependency, setting or
+tool; older checkpoints continue. In four airbench V1 runs with Qwen4 on Basalt the prompt cache covered about 94 % of
+the input instead of 8 %, and a run took 4:01 to 6:20 instead of 8:28.
+
+- **Cache-stable requests (1a).** Every CURRENT STATE stays in the history as it was sent, so each decision request
+  begins with the whole previous request and the provider's prompt cache can reuse it. A later CURRENT STATE lists only
+  the changed values (`update`, `cleared`); the full state follows a compaction. In run `8dede18ae355` the cache had
+  covered only the system prompt, and about 41 % of the run time went into reading the rest again.
+- **Budget from reported input tokens (1b).** Once the provider reports input tokens, the context budget uses the
+  measured bytes per token of the run, also above the former fixed 2.5, so the window is used and the history is
+  compacted later. Without reported usage the estimate stays; output reserve and safety margin are unchanged.
+- **Low-loss compaction (1c).** List items of a tool answer stay whole while the list fits (AB10). Every cut names its
+  step, field, tool and source (command, URL or path) and the total length. The overall assignment of a planning order
+  is shortened only with the task; the work state lists up to 40 changed files, and the current task and notes keep
+  1,200 characters, cut visibly.
+- **Known limitation.** A task text that arrives later through a tool (for example challenge texts fetched from a
+  web service) is still compacted like any other tool answer; the cut marker names where to read it again, but the
+  model does not always do so. Planned as OC-CTX2.
+
 ## 2.10.9 — Correctness, Lifecycle & Index Efficiency
 
 Released on 1 January 2027. One additive data change (a nullable column in `project_tasks`), applied at the first start; no new
