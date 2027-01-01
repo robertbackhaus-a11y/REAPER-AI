@@ -3,6 +3,37 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.12.0 — Reliable Changes
+
+Released on 1 January 2027. Syntax diagnostics after changes (OC-LSP1, first part), a clearer write-tool contract
+(TI01) and browser catalog lines (OC-BRW1). No data change, no new dependency, setting or tool; older checkpoints
+continue. An airbench V1 comparison run with Qwen4 on Basalt (reasoning effort high) scored 29/30 like the reference
+run of 2.11.0.
+
+- **Syntax error visible right after a change (OC-LSP1, first part).** When `write_file`, `apply_patch` or
+  `replace_symbol` leaves a Python, JSON or TOML file that does not parse, the tool result lists the first syntax error
+  in `diagnostics` (file, line, column, message; `pre_existing` when the file did not parse before the change either).
+  The check runs in the REAPER process, takes well under a millisecond, starts no process and adds nothing when the file
+  parses; the write stands. JSON files that by convention allow comments (`tsconfig.json`, `.vscode`) are
+  not checked. A replay of the 336 stored `write_file` contents of Python and JSON files in production
+  found the 8 known syntax errors and no false report. Not a linter, type check or language server: semantic errors
+  (undefined names, wrong types, C# compiler errors) still show only when the model runs the build or the tests.
+- **Write tools refuse less and say why (TI01).** Stored runs had 203 failed writes out of 1,621; three causes are
+  fixed. Arguments written beside `args` instead of inside it are taken as the arguments, and a write with no
+  arguments at all names the keys it received instead of "requires a file path". An `expected_hash` that the run never
+  observed for that file (copied wrongly or from an earlier run) counts as missing, so the engine supplies the observed
+  hash as for a missing one; a hash of an older own state is still refused as stale, and the file's current hash is
+  kept. A patch whose expected text is not in the unchanged file now gets the text error (with the existing
+  near-match hint) instead of "requires expected_hash". A patch of a file the run has not read (or read only in part)
+  is accepted when every expected text occurs exactly once in the file and the file did not change after the run's
+  last look at it; the unique text guards the change as the read hash does.
+- **Browser tools (OC-BRW1).** The catalog line of a large MCP tool set now shows allowed values, non-string types and
+  the fields of object lists, for example `browser_fill_form(fields*[{element, target*, name*, type*=textbox|...,
+  value*}])`; half of the stored browser failures were arguments the old line could not show (`ref` instead of
+  `target`, `level: "all"`). The browser catalog grows by about 1 KB. The detection of files a tool wrote no longer
+  takes escaped line breaks in page text for network paths, which cost about 5.5 s each (33 s in one stored run).
+  The catalog note asks for relative file names, since servers refuse paths outside their own directory.
+
 ## 2.11.1 — Loaded Assignment Parts
 
 Released on 1 January 2027. OC-CTX2, the second part of the context management work. No data change, no new
