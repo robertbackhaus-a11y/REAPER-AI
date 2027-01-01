@@ -3,6 +3,57 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.10.9 — Correctness, Lifecycle & Index Efficiency
+
+Released on 1 January 2027. One additive data change (a nullable column in `project_tasks`), applied at the first start; no new
+dependency or setting.
+
+- **Browser files (PT01).** Workspace and artifact HTML and SVG are downloads. The browser
+  can still preview plain text, raster images and PDFs. Raw files and both editor operations
+  share the resolved workspace boundary, including Windows junctions.
+- **Task and editor state (PT02).** A rerun replaces the task's previous attempt only after
+  launch. A saved editor file returns its new hash even when indexing fails. The editor
+  displays the index diagnostic alongside the successful save.
+- **Repository index (PT03).** One Git ignore query per directory level on the ordinary
+  scan preserves directory pruning, nested rules and exceptions. File-level ignore patterns
+  still allow files in included directories to be indexed.
+- **Lifecycle and queue (PT04).** Start records the run, attachment bindings and user message
+  in one transaction. Start and resume share supervisor launch and registration. A failed
+  resume keeps its terminal record and checkpoint. Queue selection and reservation happen
+  under a short lock. The watcher waits for the task's run ID before applying its outcome.
+- **Lossless task changes (GA06, part 1).** A run of the task list saw only the first 800
+  characters of a later task but could replace its whole text; requirements beyond them and
+  the overall goal were lost. Before a change replaces or removes a shortened task, REAPER now
+  returns the complete current text once and asks for the decision again. The *Overall goal*
+  line stays with changed tasks and is added to new ones. The run that executes a replaced
+  task receives the original text as a reference; the current text stays binding. A task the
+  user edited meanwhile stays as the user left it, and an edit by the user (by hand or in the
+  planning chat) becomes the new original. Changes that were not applied are named in the
+  chat. New nullable column `project_tasks.original_prompt`.
+- **Open required points (GA06, part 2).** An entry of the model's `verification_checks` can
+  carry `"required": true` for a point the task explicitly asks for; the contract asks the model
+  to list every such point it did not do or check. The run summary marks these points, and an
+  open one comes first, uncut, in the next task's handover. The marking never returns a final
+  decision and never changes the outcome. This is the model's own report, not an independent
+  quality check.
+- **Goal comparison (GA06, part 3).** The run of the last open task of a planning order receives
+  `goal_comparison`: what every earlier task of the order reported (result, verification, open
+  required points, assumptions, tasks it added; about 600 characters per task as a guideline,
+  cuts marked, open required points and assumptions never cut). It compares the overall goal
+  with the results, closes small gaps itself and adds a task for larger ones. No additional
+  run, no fixed limit of correction rounds.
+- **Complete handover between tasks.** The next task of a planning order received at most 6,000
+  characters about the previous one; decisions were dropped as early as the command list. Replayed
+  on the 92 stored handovers of production, 68 lost decisions and 23 had a cut summary. The limit
+  is now 10,000 characters, summaries, verification and decisions are complete for every stored
+  run, and executions are shortened first. Replayed again, no summary, verification or decision is
+  cut or dropped. Shortened decisions are now named in `omitted` too.
+- **Importing `reaper_ai.api` changes no run.** The recovery of interrupted runs and tasks ran when
+  the module was imported. A run that imported it with the live server's `REAPER_DATA_DIR` marked
+  itself interrupted. Only the starting server does this now.
+- **Cleanup (PT05).** Removed the private `_image_environment` alias. Its sole test caller now
+  uses `_attachment_environment`.
+
 ## 2.10.8 — Status of OpenAI-compatible servers
 
 The Windows installer includes the status indicator below and the improvements from 2.10.6 and 2.10.7.

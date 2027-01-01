@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.10.8](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.8) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.10.9](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.9) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
 ![REAPER-AI task workspace with planning orders, task status, attempts and per-task actions](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.4.0-task-workspace.png)
 
@@ -35,7 +35,7 @@ Normal REAPER-AI runs operate with the permissions of the initiating OS user. **
 
 ## Capabilities
 
-The following capabilities are available in the published v2.10.8 product. Where a capability has narrower practical validation, this is noted below.
+The following capabilities are available in the published v2.10.9 product. Where a capability has narrower practical validation, this is noted below.
 
 | Area | Capability |
 | --- | --- |
@@ -213,10 +213,10 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.10.8 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.8)). Compare the installer's SHA-256 digest with that file before running it:
+From v2.0.0 on, REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.10.9 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.9)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.10.8.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.10.9.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: installation, update and uninstall. Versions up to v1.9.0 used the wheel procedure described in their tagged README.
@@ -335,11 +335,12 @@ On Windows, updates run through the installer of the new version (v2.0.0 and lat
 
 ## Project status and roadmap
 
-Status verified for the v2.10.8 release.
+Status verified for the v2.10.9 release.
 
 | Revision | Status | Scope |
 | --- | --- | --- |
-| [v2.10.8](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.8) | Latest published release (Windows installer) | Shows availability of OpenAI-compatible servers in use. Includes context overflow recovery and improvements to task completion and inference reporting. |
+| [v2.10.9](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.9) | Latest published release (Windows installer only) | Correctness, Lifecycle & Index Efficiency: complete handover between the tasks of a planning order, task changes that keep the original requirements, a comparison with the overall goal in the last task, more reliable run start and task list, a faster repository index, HTML and SVG files as downloads; one small additive data change, applied at the first start |
+| [v2.10.8](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.8) | Previous release (Windows installer only) | Shows availability of OpenAI-compatible servers in use. Includes context overflow recovery and improvements to task completion and inference reporting. |
 | [v2.10.5](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.5) | Previous release (Windows installer only) | Configurations: one named configuration per model server (for example Ollama and Basalt) with endpoint, key, model and all inference parameters; one is the default for new projects; projects select a configuration and override single values; replaces connection model profiles and REAPER-wide inference defaults; a one-time migration keeps the effective values of every project |
 | [v2.10.4](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.4) | Previous release (Windows installer only) | Reasoning effort and Top K for OpenAI-compatible servers (for example Basalt, LM Studio, llama.cpp, vLLM): both optional per project and model profile, the reasoning effort also as REAPER default; sent only when set, so the server's own setting applies otherwise; `off` and `0` are values; existing projects unchanged, no migration |
 | [v2.10.3](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.10.3) | Previous release (Windows installer only) | Planning order revision and management: a message in a planning order's chat can correct the order's title and text and change, add, remove or reorder tasks that never started, with a status line of what REAPER actually saved; planning orders can be renamed, edited (with an optional sync run that aligns the open tasks with the new text) and deleted with their tasks; repository deviations reported by the model are shown; a completed planning run whose tasks were not created because the API stopped is applied at the next start; two added database columns, agent autonomy unchanged |
@@ -367,7 +368,7 @@ Status verified for the v2.10.8 release.
 
 ### Development direction
 
-v2.10.8 (Status of OpenAI-compatible servers) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
+v2.10.9 (Correctness, Lifecycle & Index Efficiency) is the current release; from v2.0.0 on, installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI), while sources, earlier releases and the release workflow stay in the private source repository (release process). v1.10.0 (Goal-Oriented Adaptive Execution) stays deferred; the roadmap, section 1a, separates current planning from the development record.
 
 The project's development order is technical foundation, functional completeness, integration, real-world evaluation, then targeted optimization. The development roadmap records work packages, decisions and historical acceptance.
 
