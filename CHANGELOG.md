@@ -3,6 +3,30 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.13.0 — Semantic Code Intelligence
+
+Released on 1 January 2027. Optional C# language server (Roslyn) for compiler errors after changes and for
+type-resolved navigation, and C# namespaces in the repository index. No new tool and no data change; the repository
+index parses every file once more after the update. Without the language server REAPER-AI works as before.
+
+- **C# language server (OC-LSP1).** `scripts\Install-CSharpLanguageServer.ps1` installs the pinned Roslyn language
+  server (`roslyn-language-server.win-x64` 5.13.0-1.26514.10, Microsoft, MIT license, about 67 MB from nuget.org,
+  SHA-512 checked); it needs a .NET SDK with runtime 10 or newer. A run that touches C# files starts it in the
+  background; it ends with the run.
+- **Compiler errors after a change.** A write to a `.cs` file returns its compiler errors in `diagnostics` (at most
+  five, then a pointer to `index_status(path)`, which lists all errors and warnings of the file). Errors the file
+  already had are marked `pre_existing`; errors in XAML code-behind that may only need a build are marked
+  `possibly_stale`. Information only: nothing is built and no write is blocked.
+- **Type-resolved navigation (SCI02).** While the server runs, `index_references` returns the uses of the exact
+  definition and `index_symbols` adds properties, fields and events; otherwise both answer from the index as before.
+- **C# namespaces in the index (SCI01).** `index_imports` shows how many workspace files declare each `using`d
+  namespace; `index_importers` of a C# file lists the files that use one of its types and see its namespace. A
+  `using` alone never counts as a dependency.
+- **Model acceptance.** Two runs with Qwen4 on the same C# task, with and without the language server, both solved
+  it completely; with the server REAPER reported no false error. In these runs no compiler error arose for the
+  server to report, and the model did not choose the index tools, so a practical benefit in autonomous runs is not
+  yet shown.
+
 ## 2.12.1 — Maintenance
 
 Released on 1 January 2027. Less stored and repeated data, fewer process starts. No new dependency, setting or tool. An existing
