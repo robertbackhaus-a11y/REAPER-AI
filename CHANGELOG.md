@@ -3,6 +3,20 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.11.1 — Loaded Assignment Parts
+
+Released on 1 January 2027. OC-CTX2, the second part of the context management work. No data change, no new
+dependency, setting or tool; older checkpoints continue.
+
+- **Loaded assignment parts survive compaction (OC-CTX2).** A tool answer from a source the assignment names explicitly
+  (a URL in the task or the original assignment, fetched with GET, or a local file named there that the run has not
+  changed) is kept whole at every compaction level, within 25 % of the history budget, newest first. A newer answer to
+  the identical request, or with the same content, replaces an older one; another query string or page is another
+  request. The kept set changes only at a compaction event, so the prompt cache stays valid between events; the
+  `context_compacted` event lists the kept steps and every such answer left out, with source, size and reason. Fixes
+  the known limitation of 2.11.0 (run `99bae1c7d826`: `temporal-2` and `implement-1`). No new tool, setting, rule or
+  model call; older checkpoints continue.
+
 ## 2.11.0 — Context Management
 
 Released on 1 January 2027. Delivery 1 of OC-CTX1. No data change, no new dependency, setting or
