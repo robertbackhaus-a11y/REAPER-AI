@@ -8,7 +8,7 @@ REAPER-AI is a single-user application for carrying out software engineering tas
 
 The project is designed for developers and engineers who want an autonomous agent without a mandatory hosted orchestration service or a dependency on a single model vendor. Local inference is supported through Ollama and OpenAI-compatible servers; OpenAI and Anthropic are available as additional providers.
 
-**Latest published release:** [v2.14.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.14.0) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
+**Latest published release:** [v2.14.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.14.1) (Windows installer) · **Python:** 3.12+ · **License:** [Proprietary](LICENSE.md)
 
 ![REAPER-AI task workspace with planning orders, task status, attempts and per-task actions](https://raw.githubusercontent.com/robertbackhaus-a11y/REAPER-AI/main/assets/reaper-ai-v2.4.0-task-workspace.png)
 
@@ -138,7 +138,7 @@ The model receives the task, relevant project information, instructions, prior c
 
 The index supports Python, JavaScript, TypeScript, Go, Rust, Java, C#, C and C++. It is an aid to navigation, not a substitute for reading the relevant implementation. Several successful practical runs used targeted source reads rather than the index.
 
-During long runs the engine keeps requests stable from one decision to the next, so a model server can reuse its prompt cache. When the context budget is reached, the oldest observations are shortened first, every cut names its source, and files or addresses the task itself names are kept whole as far as the budget allows. Current-task information, plan items and the latest 20 decision notes belong to the model and remain available separately; the engine does not establish their semantic truth.
+During long runs the engine keeps requests stable from one decision to the next, so a model server can reuse its prompt cache. When the context budget is reached, the oldest observations are shortened first, every cut names its source, older steps keep a line with what they accessed and why, and files or addresses the task itself names are kept whole as far as the budget allows. Current-task information, plan items and the latest 20 decision notes belong to the model and remain available separately; the engine does not establish their semantic truth.
 
 ### Projects and sequential tasks
 
@@ -231,10 +231,10 @@ The editor supports multiple file tabs, syntax colouring, word wrap and confirma
 
 ### Install on Windows
 
-REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.14.0 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.14.0)). Compare the installer's SHA-256 digest with that file before running it:
+REAPER-AI is installed and updated on Windows with the installer `REAPER-AI-Setup-v<version>.exe`. It is published with `SHA256SUMS.txt` in the public distribution repository ([v2.14.1 release](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.14.1)). Compare the installer's SHA-256 digest with that file before running it:
 
 ```powershell
-Get-FileHash .\REAPER-AI-Setup-v2.14.0.exe -Algorithm SHA256
+Get-FileHash .\REAPER-AI-Setup-v2.14.1.exe -Algorithm SHA256
 ```
 
 The installer runs without administrator rights, installs to `C:\tools\Reaper-AI` by default and creates a Start menu entry (a desktop shortcut is optional). **REAPER-AI** in the Start menu starts the local server in the background and opens [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in the default browser; starting it again only opens the browser. The **Stop** button at the top right of the web interface ends REAPER-AI, cancelling running runs the regular way; external providers such as Ollama keep running. Running the installer of a newer version updates the installation and keeps `data`, logs, backups and the credentials in the Windows Credential Manager; uninstalling keeps them as well. Details: installation, update and uninstall.
@@ -355,8 +355,8 @@ On Windows, updates run through the installer of the new version (v2.0.0 and lat
 
 | State | Version | Scope |
 | --- | --- | --- |
-| Latest published release | [v2.14.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.14.0) | Windows installer; combined read and search tools, undo of a run's file changes |
-| Previous release | [v2.13.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.13.0) | Windows installer; semantic code intelligence for C# |
+| Latest published release | [v2.14.1](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.14.1) | Windows installer; research history preserved better when the context is compacted |
+| Previous release | [v2.14.0](https://github.com/robertbackhaus-a11y/REAPER-AI/releases/tag/v2.14.0) | Windows installer; combined read and search tools, undo of a run's file changes |
 
 The [changelog](CHANGELOG.md) lists the changes of every published version. Installers are published in the public distribution repository [REAPER-AI](https://github.com/robertbackhaus-a11y/REAPER-AI); sources and the release workflow stay in the private source repository.
 ## Known limitations

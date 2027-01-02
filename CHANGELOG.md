@@ -3,6 +3,22 @@
 All notable product changes are recorded here. Public Windows-installer
 distribution begins with version 2.0.0.
 
+## 2.14.1 — Context Continuity
+
+Released on 2 January 2027. The research history of a long run is preserved better when its context is compacted. No data
+change; earlier runs and checkpoints stay readable and resumable.
+
+- **More complete one-line history (AB11).** When the history of a long run is compacted, the oldest steps become one
+  line each. That line now names all addresses of a batch request (the common beginning once, within 200 characters,
+  with the number of addresses left out), the arguments of tools whose target was missing before (SQL queries, browser
+  actions), and up to 300 instead of 120 characters of the reason. A structured result of up to 200 characters, such
+  as a count from a SQL query, stays in the line.
+- **Targets before reasons (AB11).** When these lines exceed their share of the context, the oldest reasons are dropped
+  before any target, as before. The compaction limits and the system prompt are unchanged.
+- **Limitation.** Larger results are still shortened. The line shows what was checked; for the result itself the model
+  has to keep a note or repeat the request. The change was checked by replaying a recorded run, not with new model
+  runs; an effect on the results of a model is not shown.
+
 ## 2.14.0 — Combined Tools & Undo
 
 Released on 1 January 2027. Fewer tools for reading and searching, and taking back the file changes of a run. No
